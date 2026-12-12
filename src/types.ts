@@ -100,6 +100,13 @@ export type WorkflowTriggerBase = {
   workflowId: string;
   workflowVersion?: number;
   enabled: boolean;
+  /**
+   * Frozen JSON-safe input values (for example Workflow Editor's resolved input profile) bound to
+   * every run this trigger starts. Each run's input is these values with the occurrence data laid
+   * over them: occurrence fields (`scheduledAt`; webhook `body`, `headers`, `query`; manual caller
+   * input) win on a key collision. Re-registering changes only later occurrences.
+   */
+  input?: Record<string, unknown>;
 };
 
 export type ManualWorkflowTrigger = WorkflowTriggerBase & {

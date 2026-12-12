@@ -222,8 +222,13 @@ test("successive scheduled minutes overlap with distinct runs and never double-d
   assert.notEqual(first!.idempotencyKey, second!.idempotencyKey);
   assert.deepEqual(
     [first!.input, second!.input],
-    [{ scheduledAt: "2026-12-13T09:00:00.000Z" }, { scheduledAt: "2026-12-13T09:01:00.000Z" }],
+    [
+      { exportDate: "2026-12-12", currency: "EUR", scheduledAt: "2026-12-13T09:00:00.000Z" },
+      { exportDate: "2026-12-12", currency: "EUR", scheduledAt: "2026-12-13T09:01:00.000Z" },
+    ],
   );
+  // The run record stores exactly the input the dispatcher received.
+  assert.deepEqual(engine.getRun(first!.runId)?.input, first!.input);
   assert.equal(host.ticker.pendingObservations(), 2);
 
   // Re-observing either minute dispatches nothing new.
@@ -272,6 +277,7 @@ test("a webhook fires once and a disabled trigger never fires", async () => {
   });
   assert.equal(runner.requests.length, 1);
   const [request] = runner.requests;
+  assert.equal(request?.input?.currency, "EUR", "the trigger's frozen inputs reach the run");
   assert.deepEqual(request?.input?.body, { exportDate: "2026-12-01" });
   assert.deepEqual(request?.input?.query, { region: "emea" });
   const headers = request?.input?.headers as Record<string, string>;

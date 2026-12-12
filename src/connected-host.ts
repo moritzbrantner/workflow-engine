@@ -40,7 +40,10 @@ export type ConnectedHostTriggerDeployment = {
   version: 1;
   triggers: Array<{
     trigger: ConnectedHostTrigger;
-    /** Frozen input values; binding them to runs is workflow-engine#65. */
+    /**
+     * Frozen input values the trigger's runs receive, with occurrence data (`scheduledAt`,
+     * webhook `body`/`headers`/`query`) laid over them.
+     */
     input?: Record<string, unknown>;
     inputProfile?: { id: string; name: string };
   }>;
@@ -199,12 +202,14 @@ function parseDeployment(value: unknown): ConnectedHostTriggerDeployment {
 function toEngineTrigger(
   trigger: ConnectedHostTrigger,
   workflow: { workflowId: string; workflowVersion: number },
+  input: Record<string, unknown> | undefined,
 ): WorkflowTriggerInput | { unsupported: string } {
   const base = {
     id: engineTriggerId(workflow.workflowId, trigger.id),
     workflowId: workflow.workflowId,
     workflowVersion: workflow.workflowVersion,
     enabled: trigger.enabled ?? true,
+    ...(input === undefined ? {} : { input }),
   };
   switch (trigger.type) {
     case "manual":
@@ -303,7 +308,7 @@ export function createWorkflowEngineHost(options: WorkflowEngineHostOptions): Wo
     const trigger = triggers.find((candidate) => candidate.id === registered.engineTriggerId);
     const own = runs.filter((run) => run.triggerId === registered.engineTriggerId);
     const last = lastRunOf(own);
-    const scheduledAt = last?.input.scheduledAt;
+    const scheduledAt = trigger?.type === "cron" ? last?.input.scheduledAt : undefined;
     return {
       triggerId: registered.triggerId,
       state: trigger?.enabled ? "active" : "inactive",
@@ -339,8 +344,8 @@ export function createWorkflowEngineHost(options: WorkflowEngineHostOptions): Wo
       workflow: input.workflow,
     });
     const workflow = { workflowId: definition.workflowId, workflowVersion: definition.version };
-    const registered: RegisteredTrigger[] = deployment.triggers.map(({ trigger }) => {
-      const engineInput = toEngineTrigger(trigger, workflow);
+    const registered: RegisteredTrigger[] = deployment.triggers.map(({ trigger, input }) => {
+      const engineInput = toEngineTrigger(trigger, workflow, input);
       if ("unsupported" in engineInput) {
         return { triggerId: trigger.id, state: "unsupported", message: engineInput.unsupported };
       }

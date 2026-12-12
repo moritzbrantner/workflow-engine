@@ -28,6 +28,29 @@ engine.registerTrigger({
 });
 ```
 
+### Trigger input values
+
+A trigger may carry frozen input values, for example Workflow Editor's resolved input profile:
+
+```ts
+engine.registerTrigger({
+  type: "cron",
+  workflowId: "daily-report",
+  cron: "0 8 * * *",
+  input: { currency: "EUR", rows: 100 },
+});
+```
+
+Each run the trigger starts is dispatched with these values and the occurrence data laid over them, in one flat object. The occurrence data wins when a key appears in both:
+
+| Trigger   | Occurrence data                                     | Run input for `{ currency: "EUR" }`                            |
+| --------- | --------------------------------------------------- | -------------------------------------------------------------- |
+| `cron`    | `scheduledAt`, the UTC minute                       | `{ currency: "EUR", scheduledAt: "2026-12-13T08:00:00.000Z" }` |
+| `webhook` | `body` (when sent), `headers`, `query`              | `{ currency: "EUR", body, headers, query }`                    |
+| `manual`  | the input passed to `fireTrigger(triggerId, input)` | `{ currency: "EUR", ...input }`                                |
+
+The run record stores exactly the input the dispatcher received. Values must be JSON-safe plain objects and are copied at registration, so re-registering the trigger with new values affects only later occurrences, and earlier run records keep their inputs. Trigger inputs are ordinary stored values: do not put secrets in them.
+
 The engine remains deliberately single-process by default. The store and dispatcher are explicit boundaries so queue-backed dispatch or another durable store can be added without changing workflow documents.
 
 ## Durable local store
@@ -105,7 +128,7 @@ Activation behaves like this:
 - Engine trigger ids are namespaced as `<workflowId>:<triggerId>`.
 - A trigger the new deployment drops, or one that fails to register, is disabled.
 - `event` triggers (file arrival, repository) are reported `unsupported` until #64.
-- The descriptor's frozen input values are not yet merged into runs; that is #65.
+- Each deployment entry's frozen `input` is registered with its trigger, so every run the trigger starts receives it (see [Trigger input values](#trigger-input-values)). Re-activating with changed values affects only later occurrences.
 - Trigger status reflects activations since the host started. After a restart, activate again; triggers in a file store keep firing meanwhile.
 - Webhook paths are global, so two workflows on the same path both fire. Webhook headers reach run input without credential headers.
 
