@@ -59,6 +59,56 @@ Cron scheduling commits the occurrence claim and its initial queued run in one s
 
 Scheduled occurrences may overlap (TECH-002). `tick()` claims and starts every matching occurrence synchronously, then resolves once those dispatches finish. A host should therefore call `tick()` for each minute **without awaiting earlier ticks**: a long-running occurrence must not delay the next one. Each occurrence gets its own run ID, idempotency key and pinned workflow version, and re-observing a minute, on any engine instance sharing the store or after a restart, never dispatches it twice. `src/cron-overlap.test.ts` proves this with an unresolved first run, using both the in-memory and the file store.
 
+## Connected host for Workflow Editor
+
+`createWorkflowEngineHost({ engine, token })` serves the engine over HTTP to Workflow Editor's connected-host interface (TECH-003). It also runs its own schedule ticker, which observes the clock every few seconds and never waits for earlier dispatches, so overlapping occurrences behave as TECH-002 requires. The engine and its dispatcher come from the composition root, so this package still does not depend on `workflow-runner`.
+
+Run the local demo:
+
+```sh
+WORKFLOW_ENGINE_HOST_TOKEN=dev-token bun run host
+```
+
+Configure it with these environment variables:
+
+| Variable                         | Default                    | Meaning                                                                        |
+| -------------------------------- | -------------------------- | ------------------------------------------------------------------------------ |
+| `WORKFLOW_ENGINE_HOST_TOKEN`     | random, printed at startup | Bearer token for every API and webhook request                                 |
+| `WORKFLOW_ENGINE_HOST_PORT`      | `8790`                     | Port                                                                           |
+| `WORKFLOW_ENGINE_HOST_ADDRESS`   | `127.0.0.1`                | Bind address                                                                   |
+| `WORKFLOW_ENGINE_STATE_FILE`     | in-memory                  | Path of the durable JSON store                                                 |
+| `WORKFLOW_ENGINE_DISPATCHER`     | echo dispatcher            | Module exporting `createDispatcher()` that returns a `{ dispatch }` dispatcher |
+| `WORKFLOW_ENGINE_ALLOWED_ORIGIN` | `*`                        | CORS origin of the browser-hosted editor                                       |
+
+To run workflows for real, point `WORKFLOW_ENGINE_DISPATCHER` at a small wrapper in your composition root:
+
+```ts
+// runner-dispatcher.ts
+import { createWorkflowRunner } from "@moritzbrantner/workflow-runner";
+export const createDispatcher = () => createWorkflowRunner();
+```
+
+Every route except `GET /v1/health` and the CORS preflight needs `Authorization: Bearer <token>`:
+
+| Route                                      | Body / result                                                                                                                                                                                |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PUT /v1/workflows/:workflowId/activation` | Body `{ workflow, deployment }`: the compiled workflow and the editor's `workflow-editor.trigger-deployment` descriptor. Returns `{ workflowId, workflowVersion, workflowDigest, triggers }` |
+| `GET /v1/workflows/:workflowId/triggers`   | The same shape for the last activation; `triggers` is `[]` before any activation                                                                                                             |
+| `<METHOD> /v1/webhooks/<trigger path>`     | `202 { runs: [{ runId, workflowId, triggerId }] }` without waiting for the runs to finish; `404` when no enabled trigger matches                                                             |
+| `GET /v1/runs/:runId`                      | The run record                                                                                                                                                                               |
+
+Each entry in `triggers` has Workflow Editor's `WorkflowEditorTriggerStatus` shape: `triggerId`, `state` (`active`, `inactive`, `unsupported` or `failed`), plus `runCount`, `lastRunId`, `lastOccurrenceAt` and `message` when known.
+
+Activation behaves like this:
+
+- It registers the workflow (a changed digest becomes a new version) and pins every trigger to that version.
+- Engine trigger ids are namespaced as `<workflowId>:<triggerId>`.
+- A trigger the new deployment drops, or one that fails to register, is disabled.
+- `event` triggers (file arrival, repository) are reported `unsupported` until #64.
+- The descriptor's frozen input values are not yet merged into runs; that is #65.
+- Trigger status reflects activations since the host started. After a restart, activate again; triggers in a file store keep firing meanwhile.
+- Webhook paths are global, so two workflows on the same path both fire. Webhook headers reach run input without credential headers.
+
 ## Roadmap
 
 See [ROADMAP.md](./ROADMAP.md) for the next implementation slices and boundary constraints.
