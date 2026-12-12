@@ -124,7 +124,28 @@ export type WebhookWorkflowTrigger = WorkflowTriggerBase & {
   method: string;
 };
 
-export type WorkflowTrigger = ManualWorkflowTrigger | CronWorkflowTrigger | WebhookWorkflowTrigger;
+/**
+ * An external event trigger (Workflow Editor's `event` trigger): a file arrival, a repository
+ * event or another observed occurrence a host adapter delivers through `handleEvent`.
+ */
+export type EventWorkflowTrigger = WorkflowTriggerBase & {
+  type: "event";
+  /** Event source the host delivers, for example `file` or `repository`. */
+  source: string;
+  /** Event name within the source, for example `created` or `push`. */
+  event: string;
+  /**
+   * Glob matched against the delivered event's `subject` (a file path or a ref): `*` and `?`
+   * stay within one `/` segment, `**` spans segments. Without a filter every subject matches.
+   */
+  filter?: string;
+};
+
+export type WorkflowTrigger =
+  | ManualWorkflowTrigger
+  | CronWorkflowTrigger
+  | WebhookWorkflowTrigger
+  | EventWorkflowTrigger;
 
 export type WorkflowTriggerInput =
   | (Omit<ManualWorkflowTrigger, "id" | "enabled"> & { id?: string; enabled?: boolean })
@@ -133,7 +154,8 @@ export type WorkflowTriggerInput =
       id?: string;
       enabled?: boolean;
       method?: string;
-    });
+    })
+  | (Omit<EventWorkflowTrigger, "id" | "enabled"> & { id?: string; enabled?: boolean });
 
 export type WorkflowRunStatus =
   | "queued"
@@ -293,6 +315,26 @@ export type WebhookRequest = {
   query?: Record<string, string>;
 };
 
+/**
+ * One observed external event, as a host adapter (file watcher, Git provider relay) delivers it.
+ * Watching a filesystem or a provider is the adapter's concern, not the engine's.
+ */
+export type WorkflowEventOccurrence = {
+  /** Event source, matched exactly against `EventWorkflowTrigger.source`. */
+  source: string;
+  /** Event name, matched exactly against `EventWorkflowTrigger.event`. */
+  event: string;
+  /**
+   * Stable id of this occurrence from the observer, for example a provider delivery id or a path
+   * with its modification time. Each trigger dispatches at most one run per occurrence id.
+   */
+  occurrenceId: string;
+  /** What a trigger's `filter` matches: a file path, a branch or tag ref. */
+  subject?: string;
+  /** JSON-safe event data the run receives as `payload`. */
+  payload?: unknown;
+};
+
 export type WorkflowEngine = {
   registerWorkflow(input: RegisterWorkflowInput): WorkflowDefinition;
   registerTrigger(input: WorkflowTriggerInput): WorkflowTrigger;
@@ -300,6 +342,12 @@ export type WorkflowEngine = {
   startRun(input: StartWorkflowRunInput): Promise<WorkflowRunRecord>;
   recoverRuns(): Promise<WorkflowRecoveryResult>;
   handleWebhook(request: WebhookRequest): Promise<WorkflowRunRecord[]>;
+  /**
+   * Dispatches one run per enabled event trigger matching the occurrence. A trigger that already
+   * dispatched this occurrence id (on any engine sharing the store, or before a restart) is
+   * skipped. Resolves with the runs this call started, once their dispatches finish.
+   */
+  handleEvent(occurrence: WorkflowEventOccurrence): Promise<WorkflowRunRecord[]>;
   tick(now?: Date): Promise<WorkflowRunRecord[]>;
   getRun(runId: string): WorkflowRunRecord | undefined;
   /** Tasks of runs that are waiting for a response, oldest first. */

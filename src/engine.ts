@@ -8,6 +8,12 @@ import {
   WorkflowTaskNotPendingError,
   WorkflowTaskResponseInvalidError,
 } from "./engine-errors.js";
+import {
+  eventIdempotencyKey,
+  eventOccurrenceInput,
+  eventTriggerMatches,
+  normalizeEventOccurrence,
+} from "./events.js";
 import { validateTaskResponse, waitFromCheckpoint } from "./human-tasks.js";
 import {
   assertJsonSafe,
@@ -30,6 +36,7 @@ import {
 } from "./triggers.js";
 import type {
   CronWorkflowTrigger,
+  EventWorkflowTrigger,
   StartWorkflowRunInput,
   WebhookWorkflowTrigger,
   WorkflowDefinition,
@@ -435,6 +442,51 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
           }),
         ),
       );
+    },
+
+    async handleEvent(observed) {
+      const occurrence = normalizeEventOccurrence(observed);
+      const triggers = store
+        .listTriggers()
+        .filter(
+          (trigger): trigger is EventWorkflowTrigger =>
+            trigger.type === "event" && trigger.enabled && eventTriggerMatches(trigger, occurrence),
+        );
+      // Like tick(): claim and start every matching trigger before awaiting any dispatch. The
+      // store admits one run per idempotency key, so the run itself is the (trigger, occurrence)
+      // claim and a duplicate observation never dispatches twice.
+      const started: Promise<DispatchAttempt>[] = [];
+      try {
+        for (const trigger of triggers) {
+          const idempotencyKey = eventIdempotencyKey(trigger.id, occurrence.occurrenceId);
+          if (store.getRunByIdempotencyKey(idempotencyKey)) {
+            continue;
+          }
+          const definition = resolveDefinition(trigger.workflowId, trigger.workflowVersion);
+          const queuedRun = createQueuedRun(definition, {
+            workflowId: trigger.workflowId,
+            ...(trigger.workflowVersion === undefined
+              ? {}
+              : { workflowVersion: trigger.workflowVersion }),
+            triggerId: trigger.id,
+            idempotencyKey,
+            input: triggerRunInput(trigger, eventOccurrenceInput(occurrence)),
+          });
+          try {
+            store.saveRun(queuedRun);
+          } catch (error) {
+            if (error instanceof WorkflowRunIdempotencyConflictError) {
+              continue;
+            }
+            throw error;
+          }
+          started.push(dispatchRun(definition, queuedRun.id));
+        }
+      } catch (error) {
+        await Promise.allSettled(started);
+        throw error;
+      }
+      return (await Promise.all(started)).map((attempt) => attempt.run);
     },
 
     async tick(tickDate = now()) {

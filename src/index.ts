@@ -3,6 +3,7 @@ export {
   createWorkflowEngineHost,
   type ConnectedHostActivation,
   type ConnectedHostActivationInput,
+  type ConnectedHostEventResult,
   type ConnectedHostRequest,
   type ConnectedHostResponse,
   type ConnectedHostTrigger,
@@ -14,6 +15,7 @@ export {
   type WorkflowEngineHostServer,
 } from "./connected-host.js";
 export { matchesCron } from "./cron.js";
+export { eventFilterPattern } from "./events.js";
 export { digestExecutableWorkflow } from "./digest.js";
 export { createWorkflowEngine } from "./engine.js";
 export {
@@ -45,6 +47,7 @@ export {
 } from "./store-errors.js";
 export type {
   CronWorkflowTrigger,
+  EventWorkflowTrigger,
   ExecutableWorkflow,
   ExecutableWorkflowEdge,
   ExecutableWorkflowNode,
@@ -60,6 +63,7 @@ export type {
   WorkflowEngine,
   WorkflowEngineOptions,
   WorkflowEngineStore,
+  WorkflowEventOccurrence,
   WorkflowHumanTaskResponseValidator,
   WorkflowPendingTask,
   WorkflowRecoveryResult,

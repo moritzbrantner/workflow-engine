@@ -11,6 +11,7 @@ import { WorkflowValueNotJsonSafeError } from "./store-errors.js";
 import type {
   ExecutableWorkflow,
   WorkflowEngine,
+  WorkflowEventOccurrence,
   WorkflowRunRecord,
   WorkflowTrigger,
   WorkflowTriggerInput,
@@ -42,7 +43,7 @@ export type ConnectedHostTriggerDeployment = {
     trigger: ConnectedHostTrigger;
     /**
      * Frozen input values the trigger's runs receive, with occurrence data (`scheduledAt`,
-     * webhook `body`/`headers`/`query`) laid over them.
+     * webhook `body`/`headers`/`query`, event `event`/`payload`) laid over them.
      */
     input?: Record<string, unknown>;
     inputProfile?: { id: string; name: string };
@@ -77,6 +78,9 @@ export type ConnectedHostWebhookResult = {
   runs: Array<{ runId: string; workflowId: string; triggerId: string }>;
 };
 
+/** Runs an event delivery started; empty when no trigger matched or all saw it already. */
+export type ConnectedHostEventResult = ConnectedHostWebhookResult;
+
 export type ConnectedHostRequest = {
   method: string;
   /** Path and query, for example `/v1/workflows/report/triggers`. */
@@ -93,7 +97,7 @@ export type ConnectedHostResponse = {
 
 export type WorkflowEngineHostOptions = {
   engine: WorkflowEngine;
-  /** Local bearer token every API and webhook request must present. */
+  /** Local bearer token every API, webhook and event request must present. */
   token: string;
   /** Clock the schedule ticker observes; pass the engine's clock. */
   now?: () => Date;
@@ -103,7 +107,7 @@ export type WorkflowEngineHostOptions = {
   allowedOrigin?: string;
   /** Largest accepted request body; defaults to 4 MiB. */
   maxBodyBytes?: number;
-  /** Errors of background work: schedule observations and webhook dispatches. */
+  /** Errors of background work: schedule observations, webhook and event dispatches. */
   onError?: (error: unknown) => void;
 };
 
@@ -224,8 +228,13 @@ function toEngineTrigger(
         method: trigger.method ?? "POST",
       };
     case "event":
+      // Events of any source arrive through POST /v1/events from a host adapter.
       return {
-        unsupported: `${trigger.source ?? "External"} events are not delivered by this host yet (workflow-engine#64).`,
+        ...base,
+        type: "event",
+        source: String(trigger.source ?? ""),
+        event: String(trigger.event ?? ""),
+        ...(typeof trigger.filter === "string" && trigger.filter ? { filter: trigger.filter } : {}),
       };
     default:
       return { unsupported: `Trigger type "${trigger.type}" is not supported by this host.` };
@@ -263,7 +272,7 @@ function parseBody(request: ConnectedHostRequest): unknown {
 /**
  * A runnable Workflow Engine host for Workflow Editor's connected-host interface (TECH-003). It
  * activates compiled workflows with their trigger deployment, reports trigger status, receives
- * webhooks and runs an independent schedule ticker. The engine (and its injected dispatcher)
+ * webhooks and delivered events, and runs an independent schedule ticker. The engine (and its injected dispatcher)
  * comes from the composition root.
  */
 export function createWorkflowEngineHost(options: WorkflowEngineHostOptions): WorkflowEngineHost {
@@ -403,18 +412,50 @@ export function createWorkflowEngineHost(options: WorkflowEngineHostOptions): Wo
       Object.entries(request.headers).filter(([name]) => !credentialHeaders.has(name)),
     );
     const body = parseBody(request);
-    // The engine claims and starts each matching run synchronously; the response reports them
-    // without waiting for the (possibly long) dispatch to finish.
-    const before = new Set(engine.listRuns().map((run) => run.id));
-    void engine
-      .handleWebhook({
+    return startedRuns(() =>
+      engine.handleWebhook({
         path,
         method,
         ...(body === undefined ? {} : { body }),
         headers,
         query,
-      })
-      .catch(onError);
+      }),
+    );
+  };
+
+  const receiveEvent = (request: ConnectedHostRequest): ConnectedHostEventResult => {
+    const body = parseBody(request);
+    if (!isRecord(body)) {
+      throw new ConnectedHostRequestError(
+        400,
+        "Expected a JSON body { source, event, occurrenceId, subject?, payload? }.",
+      );
+    }
+    for (const field of ["source", "event", "occurrenceId"] as const) {
+      if (typeof body[field] !== "string" || !body[field]) {
+        throw new ConnectedHostRequestError(400, `Event ${field} must be a non-empty string.`);
+      }
+    }
+    if (body.subject !== undefined && (typeof body.subject !== "string" || !body.subject)) {
+      throw new ConnectedHostRequestError(400, "Event subject must be a non-empty string.");
+    }
+    const occurrence: WorkflowEventOccurrence = {
+      source: body.source as string,
+      event: body.event as string,
+      occurrenceId: body.occurrenceId as string,
+      ...(body.subject === undefined ? {} : { subject: body.subject as string }),
+      ...(body.payload === undefined ? {} : { payload: body.payload }),
+    };
+    return startedRuns(() => engine.handleEvent(occurrence));
+  };
+
+  /**
+   * The engine claims and starts each matching run synchronously; the response reports them
+   * without waiting for the (possibly long) dispatch to finish.
+   */
+  const startedRuns = (deliver: () => Promise<WorkflowRunRecord[]>): ConnectedHostWebhookResult => {
+    const before = new Set(engine.listRuns().map((run) => run.id));
+    void deliver().catch(onError);
     const started = engine.listRuns().filter((run) => !before.has(run.id));
     const triggerIds = new Map(
       [...activations].flatMap(([workflowId, activation]) =>
@@ -475,6 +516,12 @@ export function createWorkflowEngineHost(options: WorkflowEngineHostOptions): Wo
         { error: "Missing or invalid bearer token." },
         { "www-authenticate": "Bearer" },
       );
+    }
+
+    if (path === "/v1/events") {
+      return method === "POST"
+        ? json(202, receiveEvent(request))
+        : json(405, { error: `${method} is not allowed on ${path}.` });
     }
 
     if (path.startsWith("/v1/webhooks/")) {
