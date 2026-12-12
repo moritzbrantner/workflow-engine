@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 
+import { sha256Hex } from "./artifacts.js";
 import {
   createWorkflowScheduleTicker,
   type WorkflowScheduleTicker,
@@ -92,7 +93,8 @@ export type ConnectedHostRequest = {
 export type ConnectedHostResponse = {
   status: number;
   headers: Record<string, string>;
-  body: string;
+  /** JSON text, or the exact bytes of a downloaded artifact. */
+  body: string | Uint8Array;
 };
 
 export type WorkflowEngineHostOptions = {
@@ -272,8 +274,9 @@ function parseBody(request: ConnectedHostRequest): unknown {
 /**
  * A runnable Workflow Engine host for Workflow Editor's connected-host interface (TECH-003). It
  * activates compiled workflows with their trigger deployment, reports trigger status, receives
- * webhooks and delivered events, and runs an independent schedule ticker. The engine (and its injected dispatcher)
- * comes from the composition root.
+ * webhooks and delivered events, serves run results and retained artifact bytes, and runs an
+ * independent schedule ticker. The engine (and its injected dispatcher) comes from the
+ * composition root.
  */
 export function createWorkflowEngineHost(options: WorkflowEngineHostOptions): WorkflowEngineHost {
   const { engine } = options;
@@ -490,6 +493,36 @@ export function createWorkflowEngineHost(options: WorkflowEngineHostOptions): Wo
     return presented !== undefined && timingSafeEqual(digest(presented), tokenDigest);
   };
 
+  /** The exact retained bytes, served only when they still match the recorded size and hash. */
+  const downloadArtifact = (artifactId: string): ConnectedHostResponse => {
+    const retained = engine.readArtifact(artifactId);
+    if (!retained) return json(404, { error: "Artifact not found." });
+    const { artifact, bytes } = retained;
+    if (bytes.byteLength !== artifact.byteLength || sha256Hex(bytes) !== artifact.sha256) {
+      const error = new Error(
+        `Retained bytes of artifact ${artifactId} no longer match the recorded size and SHA-256.`,
+      );
+      onError(error);
+      return json(500, { error: error.message });
+    }
+    const fileName = artifact.name.replace(/[^\w.-]/gu, "_");
+    return {
+      status: 200,
+      headers: {
+        "content-type": artifact.mediaType,
+        "content-length": String(bytes.byteLength),
+        "content-disposition": `attachment; filename="${fileName}"`,
+        "x-artifact-sha256": artifact.sha256,
+        etag: `"${artifact.sha256}"`,
+        "cache-control": "private, no-store",
+        "x-content-type-options": "nosniff",
+        "access-control-allow-origin": allowedOrigin,
+        "access-control-expose-headers": "content-disposition, x-artifact-sha256, etag",
+      },
+      body: bytes,
+    };
+  };
+
   const route = (request: ConnectedHostRequest): ConnectedHostResponse => {
     const url = new URL(request.url, "http://host.invalid");
     const method = request.method.toUpperCase();
@@ -559,10 +592,19 @@ export function createWorkflowEngineHost(options: WorkflowEngineHostOptions): Wo
       return json(405, { error: `${method} is not allowed on ${path}.` });
     }
 
-    const runRoute = /^\/v1\/runs\/([^/]+)$/u.exec(path);
+    const runRoute = /^\/v1\/runs\/([^/]+)(\/results)?$/u.exec(path);
     if (runRoute && method === "GET") {
-      const run = engine.getRun(decodeURIComponent(runRoute[1] ?? ""));
-      return run ? json(200, run) : json(404, { error: "Run not found." });
+      const runId = decodeURIComponent(runRoute[1] ?? "");
+      const found = runRoute[2] ? engine.getRunResults(runId) : engine.getRun(runId);
+      return found ? json(200, found) : json(404, { error: "Run not found." });
+    }
+
+    if (path === "/v1/artifacts" && method === "GET") {
+      return json(200, { artifacts: engine.listArtifacts() });
+    }
+    const artifactRoute = /^\/v1\/artifacts\/([^/]+)$/u.exec(path);
+    if (artifactRoute && method === "GET") {
+      return downloadArtifact(decodeURIComponent(artifactRoute[1] ?? ""));
     }
 
     return json(404, { error: `No route for ${method} ${path}.` });

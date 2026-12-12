@@ -5,6 +5,8 @@
  *   WORKFLOW_ENGINE_HOST_PORT    port, default 8790
  *   WORKFLOW_ENGINE_HOST_ADDRESS bind address, default 127.0.0.1
  *   WORKFLOW_ENGINE_STATE_FILE   JSON store path; in-memory when unset
+ *   WORKFLOW_ENGINE_ARTIFACT_DIR directory retaining run artifact bytes; `<state file>.artifacts`
+ *                                with a state file, in-memory otherwise
  *   WORKFLOW_ENGINE_DISPATCHER   module exporting `createDispatcher()`, e.g. a two-line
  *                                workflow-runner wrapper; a demo echo dispatcher when unset
  *   WORKFLOW_ENGINE_ALLOWED_ORIGIN  CORS origin for the editor, default *
@@ -13,6 +15,8 @@ import { randomBytes } from "node:crypto";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { createFileWorkflowArtifactStore } from "./artifact-file-store.js";
+import { createInMemoryWorkflowArtifactStore } from "./artifacts.js";
 import { createWorkflowEngineHost } from "./connected-host.js";
 import { createWorkflowEngine } from "./engine.js";
 import { createFileWorkflowEngineStore } from "./file-store.js";
@@ -54,7 +58,13 @@ const dispatcher = env.WORKFLOW_ENGINE_DISPATCHER
 const store = env.WORKFLOW_ENGINE_STATE_FILE
   ? createFileWorkflowEngineStore(env.WORKFLOW_ENGINE_STATE_FILE)
   : createInMemoryWorkflowEngineStore();
-const engine = createWorkflowEngine({ dispatcher, store });
+const artifactDirectory =
+  env.WORKFLOW_ENGINE_ARTIFACT_DIR ||
+  (env.WORKFLOW_ENGINE_STATE_FILE ? `${env.WORKFLOW_ENGINE_STATE_FILE}.artifacts` : undefined);
+const artifacts = artifactDirectory
+  ? createFileWorkflowArtifactStore(artifactDirectory)
+  : createInMemoryWorkflowArtifactStore();
+const engine = createWorkflowEngine({ dispatcher, store, artifacts });
 const host = createWorkflowEngineHost({
   engine,
   token,

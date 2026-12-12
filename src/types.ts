@@ -1,4 +1,9 @@
 import type {
+  WorkflowArtifactReference,
+  WorkflowArtifactStore,
+  WorkflowRunResults,
+} from "./artifacts.js";
+import type {
   WorkflowLiveRunListener,
   WorkflowLiveRunStatus,
   WorkflowRunLiveEvent,
@@ -8,6 +13,8 @@ export type ExecutableWorkflowPort = {
   id: string;
   optional?: boolean;
   defaultValue?: unknown;
+  /** Workflow Editor port payload; `mediaType` labels retained binary outputs. */
+  payload?: { mode?: string; mediaType?: string };
 };
 
 export type ExecutableWorkflowNode = {
@@ -68,15 +75,34 @@ export type WorkflowRunDispatchObserver = {
   onEvent(event: WorkflowRunLiveEvent): void;
 };
 
-export type WorkflowRunDispatchResult =
-  | { status: "succeeded"; output: unknown; events?: readonly unknown[] }
-  | { status: "failed"; error: unknown; events?: readonly unknown[] }
-  | { status: "cancelled"; events?: readonly unknown[] }
+/** Fields every dispatch result may carry. */
+export type WorkflowRunDispatchResultBase = {
+  events?: readonly unknown[];
   /**
-   * The run paused at a waiting step (Engine TECH-001). `checkpoint` is the runner's JSON-safe
-   * continuation; its `waiting` names the node, task id and request (Runner #30 format).
+   * True when the dispatcher ran mocked operations (an isolated test run, Workflow Editor
+   * Decision Atlas 5.17) rather than real work. The run and its artifacts are labelled simulated.
    */
-  | { status: "suspended"; checkpoint: unknown; events?: readonly unknown[] };
+  simulated?: boolean;
+};
+
+export type WorkflowRunDispatchResult = WorkflowRunDispatchResultBase &
+  (
+    | {
+        status: "succeeded";
+        /**
+         * Named outputs. Binary values (`Uint8Array`, `ArrayBuffer`) are retained in the
+         * engine's artifact store and recorded as `WorkflowArtifactReference`s.
+         */
+        output: unknown;
+      }
+    | { status: "failed"; error: unknown }
+    | { status: "cancelled" }
+    /**
+     * The run paused at a waiting step (Engine TECH-001). `checkpoint` is the runner's JSON-safe
+     * continuation; its `waiting` names the node, task id and request (Runner #30 format).
+     */
+    | { status: "suspended"; checkpoint: unknown }
+  );
 
 export type WorkflowRunDispatcher = {
   dispatch(
@@ -193,6 +219,10 @@ export type WorkflowRunRecord = {
   recoveryDisposition?: WorkflowRunRecoveryDisposition;
   /** Present while the run is `waiting` for a human task (or another host-declared wait). */
   waiting?: WorkflowRunWait;
+  /** References to binary outputs retained in the artifact store; the bytes never live here. */
+  artifacts?: WorkflowArtifactReference[];
+  /** True when a dispatch of this run reported mocked operations (`simulated` results). */
+  simulated?: boolean;
   createdAt: string;
   startedAt?: string;
   finishedAt?: string;
@@ -282,6 +312,8 @@ export type WorkflowEngineStore = {
 export type WorkflowEngineOptions = {
   dispatcher: WorkflowRunDispatcher;
   store?: WorkflowEngineStore;
+  /** Retains binary run outputs; in-memory when omitted. Pair a durable store with a durable one. */
+  artifacts?: WorkflowArtifactStore;
   now?: () => Date;
   createId?: () => string;
   /** Typed validation of human task responses; structural checks always apply. */
@@ -366,6 +398,14 @@ export type WorkflowEngine = {
    */
   observeRun(runId: string, listener: WorkflowLiveRunListener): () => void;
   listRuns(): WorkflowRunRecord[];
+  /** A run's named outputs and artifact references in Workflow Editor's run-snapshot shape. */
+  getRunResults(runId: string): WorkflowRunResults | undefined;
+  /** Every retained artifact reference, oldest first. */
+  listArtifacts(): WorkflowArtifactReference[];
+  /** A retained artifact's reference and exact bytes. */
+  readArtifact(
+    artifactId: string,
+  ): { artifact: WorkflowArtifactReference; bytes: Uint8Array } | undefined;
   listWorkflowVersions(workflowId: string): WorkflowDefinition[];
   listTriggers(): WorkflowTrigger[];
 };

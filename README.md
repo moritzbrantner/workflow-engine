@@ -98,7 +98,7 @@ const engine = createWorkflowEngine({ dispatcher, store });
 
 The file store atomically replaces a canonical JSON state file and serializes mutations through a lock file. Workflow-version reservation is conflict-aware, schedule claims survive restart, run identity is immutable, and terminal run states cannot regress. Lock ownership (the holder's pid, its Linux process start time, and a unique token) is published atomically. A lock whose holder process is gone, or whose pid now belongs to a different process incarnation, is reclaimed through an exclusive per-instance reclaim marker, so concurrent reclaimers can never remove a replacement lock.
 
-Stored values must be JSON-safe so every store returns exactly what was saved: run input/context passed to `startRun` and dispatcher results may only contain plain objects, dense arrays, strings, booleans, `null`, and finite numbers. Non-JSON input is rejected with `WorkflowValueNotJsonSafeError`; a dispatcher result that is not JSON-safe is recorded as an `interrupted` run with `recoveryDisposition: "manual"` and a diagnostic instead of being altered or replayed.
+Stored values must be JSON-safe so every store returns exactly what was saved: run input/context passed to `startRun` and dispatcher results may only contain plain objects, dense arrays, strings, booleans, `null`, and finite numbers. Non-JSON input is rejected with `WorkflowValueNotJsonSafeError`. Binary values in a succeeded output are the one exception: they are retained in the artifact store and recorded as references (see [Run results and artifacts](#run-results-and-artifacts)). Any other dispatcher result that is not JSON-safe is recorded as an `interrupted` run with `recoveryDisposition: "manual"` and a diagnostic instead of being altered or replayed.
 
 Every logical run has an idempotency key. Dispatcher failures explicitly classified as `not-dispatched` can be recovered with the same run ID/key:
 
@@ -131,6 +131,7 @@ Configure it with these environment variables:
 | `WORKFLOW_ENGINE_HOST_PORT`      | `8790`                     | Port                                                                           |
 | `WORKFLOW_ENGINE_HOST_ADDRESS`   | `127.0.0.1`                | Bind address                                                                   |
 | `WORKFLOW_ENGINE_STATE_FILE`     | in-memory                  | Path of the durable JSON store                                                 |
+| `WORKFLOW_ENGINE_ARTIFACT_DIR`   | see below                  | Directory that retains run artifact bytes                                      |
 | `WORKFLOW_ENGINE_DISPATCHER`     | echo dispatcher            | Module exporting `createDispatcher()` that returns a `{ dispatch }` dispatcher |
 | `WORKFLOW_ENGINE_ALLOWED_ORIGIN` | `*`                        | CORS origin of the browser-hosted editor                                       |
 
@@ -151,6 +152,9 @@ Every route except `GET /v1/health` and the CORS preflight needs `Authorization:
 | `<METHOD> /v1/webhooks/<trigger path>`     | `202 { runs: [{ runId, workflowId, triggerId }] }` without waiting for the runs to finish; `404` when no enabled trigger matches                                                                                                                                  |
 | `POST /v1/events`                          | JSON body `{ source, event, occurrenceId, subject?, payload? }` from a host adapter. `202 { runs: [{ runId, workflowId, triggerId }] }` without waiting; `runs` is `[]` when nothing matched or the occurrence was already delivered; `400` for a malformed event |
 | `GET /v1/runs/:runId`                      | The run record                                                                                                                                                                                                                                                    |
+| `GET /v1/runs/:runId/results`              | Named outputs and artifact references in the editor's run-snapshot shape; see [Run results and artifacts](#run-results-and-artifacts)                                                                                                                             |
+| `GET /v1/artifacts`                        | `{ artifacts: [reference, ...] }`: every retained artifact, oldest first, for the editor's `artifactAccess.available`                                                                                                                                             |
+| `GET /v1/artifacts/:artifactId`            | The exact retained bytes with the artifact's `content-type`, `content-length`, `x-artifact-sha256` and `content-disposition`; `404` for an unknown id                                                                                                             |
 
 Each entry in `triggers` has Workflow Editor's `WorkflowEditorTriggerStatus` shape: `triggerId`, `state` (`active`, `inactive`, `unsupported` or `failed`), plus `runCount`, `lastRunId`, `lastOccurrenceAt` and `message` when known.
 
@@ -163,6 +167,66 @@ Activation behaves like this:
 - Each deployment entry's frozen `input` is registered with its trigger, so every run the trigger starts receives it (see [Trigger input values](#trigger-input-values)). Re-activating with changed values affects only later occurrences.
 - Trigger status reflects activations since the host started. After a restart, activate again; triggers in a file store keep firing meanwhile.
 - Webhook paths are global, so two workflows on the same path both fire. Webhook headers reach run input without credential headers.
+
+## Run results and artifacts
+
+Workflow Runner returns a succeeded run's End node values as `output`, with raw `Uint8Array`s for binary ports. Its `node.succeeded` events summarize those bytes as `{ payload: "binary", byteLength }`. Before the run record is saved, the engine copies every binary value of `output` (`Uint8Array`, any typed array or `ArrayBuffer`) into an engine-owned **artifact store**. It replaces the value with a JSON-safe reference. The run record, its events and the store never hold raw bytes:
+
+```json
+{
+  "kind": "artifact",
+  "artifactId": "art-6c8fb474d7a356d8179d0a848b324524",
+  "mediaType": "image/png",
+  "byteLength": 16,
+  "sha256": "<lowercase hex>",
+  "name": "variant.png",
+  "provenance": {
+    "runId": "run-1",
+    "nodeId": "generate",
+    "portId": "image",
+    "attempt": 1,
+    "workflowId": "sales-media",
+    "workflowVersion": 1,
+    "workflowDigest": "<digest>",
+    "producedAt": "2026-12-13T09:00:02.000Z"
+  }
+}
+```
+
+This is Workflow Editor's `WorkflowExecutionArtifact`. The fields come from these sources:
+
+- **Provenance** follows the compiled workflow. An End node output resolves to the node and port wired into it. `attempt` and `producedAt` come from that node's last `node.succeeded` event.
+- **`mediaType`** is the End port's, or else the producing port's, concrete `payload.mediaType`. Without one it is `application/octet-stream`.
+- **The run record** lists the run's references in `artifacts`. Runner's `run.succeeded` event repeats the output, and there the same reference replaces the bytes.
+- **A failed save** happens when the rest of the output is not JSON-safe or the artifact store throws. Then nothing is retained, and the run becomes `interrupted` with `manual` disposition.
+
+A dispatcher that ran mocked operations, such as an isolated test run (Workflow Editor Decision Atlas 5.17), returns `simulated: true` beside its result. The run record then gets `simulated: true`, the results report `evidence: "simulated"`, and each artifact's provenance carries `simulated: true`.
+
+`GET /v1/runs/:runId/results` (or `engine.getRunResults(runId)`) returns:
+
+| Field                                                      | Meaning                                                                                                                                                                |
+| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `runId`, `workflowId`, `workflowVersion`, `workflowDigest` | Run identity                                                                                                                                                           |
+| `state`                                                    | The run status                                                                                                                                                         |
+| `mode`                                                     | `historical` once the run is `succeeded`, `failed`, `cancelled` or `interrupted`; otherwise `live`                                                                     |
+| `evidence`                                                 | `real`, or `simulated` for a simulated run                                                                                                                             |
+| `outputs`                                                  | Named outputs keyed by End port id, with file outputs as references. An output that is not a record (one terminal value) is `{ result }`. Empty until the run succeeds |
+| `artifacts`                                                | Every reference the run retained                                                                                                                                       |
+| `events`, `error`, `finishedAt`                            | When present, for the editor's `createWorkflowExecutionSnapshotFromRunnerEvents`                                                                                       |
+
+The editor's HTTP adapter builds its `WorkflowExecutionSnapshot` from `outputs`, `evidence`, `state`, `mode` and the events. Its `artifactAccess` maps like this:
+
+- `read(artifact)` fetches `GET /v1/artifacts/:artifactId` with the bearer token. The editor then checks `byteLength` and `sha256` before saving the file.
+- `available` comes from `GET /v1/artifacts`.
+
+The host also recomputes the hash before serving the bytes. If the retained bytes no longer match the reference, it answers `500` rather than serving them.
+
+The artifact store sits beside `WorkflowEngineStore`. Pass one as `createWorkflowEngine({ artifacts })`:
+
+- `createInMemoryWorkflowArtifactStore()` is the default.
+- `createFileWorkflowArtifactStore(directory)` writes `<artifactId>.bin` (the bytes) and then `<artifactId>.json` (the reference), each atomically. A listed reference therefore always has its bytes.
+
+Saving an id again with the same hash does nothing; different content throws `WorkflowArtifactConflictError`. Pair a durable run store with a durable artifact store. The demo host uses `WORKFLOW_ENGINE_ARTIFACT_DIR`, which defaults to `<WORKFLOW_ENGINE_STATE_FILE>.artifacts` when a state file is set and to memory otherwise. Retention has no size limit or expiry yet.
 
 ## Roadmap
 
