@@ -140,3 +140,31 @@ test("overlapping cron occurrences run independently across file-store instances
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("matching triggers of one minute start together while an earlier one is unresolved", async () => {
+  const host = deferredDispatcher();
+  const engine = createWorkflowEngine({ dispatcher: host.dispatcher, createId: ids("run") });
+  engine.registerWorkflow({ workflowId: "long-job", workflow });
+  for (const id of ["first", "second"]) {
+    engine.registerTrigger({ id, type: "cron", workflowId: "long-job", cron: "* * * * *" });
+  }
+  engine.registerTrigger({ id: "hook-a", type: "webhook", workflowId: "long-job", path: "/in" });
+  engine.registerTrigger({ id: "hook-b", type: "webhook", workflowId: "long-job", path: "/in" });
+
+  const tick = engine.tick(new Date("2026-10-18T09:00:05.000Z"));
+  const webhook = engine.handleWebhook({ path: "/in", body: { ok: true } });
+  assert.deepEqual(host.activeRunIds(), ["run-1", "run-2", "run-3", "run-4"]);
+
+  for (const runId of host.activeRunIds().reverse()) host.settle(runId, runId);
+  assert.deepEqual(
+    (await tick).map((run) => [run.triggerId, run.status]),
+    [
+      ["first", "succeeded"],
+      ["second", "succeeded"],
+    ],
+  );
+  assert.deepEqual(
+    (await webhook).map((run) => run.triggerId),
+    ["hook-a", "hook-b"],
+  );
+});

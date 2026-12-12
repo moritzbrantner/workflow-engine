@@ -413,10 +413,10 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
             trigger.path === request.path &&
             trigger.method === method,
         );
-      const runs: WorkflowRunRecord[] = [];
-      for (const trigger of triggers) {
-        runs.push(
-          await startRun({
+      // Each matching trigger starts its own run at once; one long run never delays another.
+      return Promise.all(
+        triggers.map((trigger) =>
+          startRun({
             workflowId: trigger.workflowId,
             ...(trigger.workflowVersion === undefined
               ? {}
@@ -428,9 +428,8 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
               query: request.query ?? {},
             },
           }),
-        );
-      }
-      return runs;
+        ),
+      );
     },
 
     async tick(tickDate = now()) {
@@ -440,34 +439,41 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
         .filter(
           (trigger): trigger is CronWorkflowTrigger => trigger.type === "cron" && trigger.enabled,
         );
-      const runs: WorkflowRunRecord[] = [];
-      for (const trigger of triggers) {
-        if (!matchesCron(trigger.cron, tickDate)) {
-          continue;
-        }
+      // Claim and start every matching occurrence before awaiting any dispatch (TECH-002): a long
+      // run of one trigger never delays another trigger's occurrence of the same minute.
+      const started: Promise<DispatchAttempt>[] = [];
+      try {
+        for (const trigger of triggers) {
+          if (!matchesCron(trigger.cron, tickDate)) {
+            continue;
+          }
 
-        const claim: WorkflowScheduleClaim = {
-          triggerId: trigger.id,
-          scheduledAt,
-          idempotencyKey: scheduleIdempotencyKey(trigger.id, scheduledAt),
-        };
-        const definition = resolveDefinition(trigger.workflowId, trigger.workflowVersion);
-        const queuedRun = createQueuedRun(definition, {
-          workflowId: trigger.workflowId,
-          ...(trigger.workflowVersion === undefined
-            ? {}
-            : { workflowVersion: trigger.workflowVersion }),
-          triggerId: trigger.id,
-          idempotencyKey: claim.idempotencyKey,
-          input: { scheduledAt },
-        });
-        if (!store.claimScheduleRun(claim, queuedRun)) {
-          continue;
-        }
+          const claim: WorkflowScheduleClaim = {
+            triggerId: trigger.id,
+            scheduledAt,
+            idempotencyKey: scheduleIdempotencyKey(trigger.id, scheduledAt),
+          };
+          const definition = resolveDefinition(trigger.workflowId, trigger.workflowVersion);
+          const queuedRun = createQueuedRun(definition, {
+            workflowId: trigger.workflowId,
+            ...(trigger.workflowVersion === undefined
+              ? {}
+              : { workflowVersion: trigger.workflowVersion }),
+            triggerId: trigger.id,
+            idempotencyKey: claim.idempotencyKey,
+            input: { scheduledAt },
+          });
+          if (!store.claimScheduleRun(claim, queuedRun)) {
+            continue;
+          }
 
-        runs.push((await dispatchRun(definition, queuedRun.id)).run);
+          started.push(dispatchRun(definition, queuedRun.id));
+        }
+      } catch (error) {
+        await Promise.allSettled(started);
+        throw error;
       }
-      return runs;
+      return (await Promise.all(started)).map((attempt) => attempt.run);
     },
 
     getRun(runId) {

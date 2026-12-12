@@ -1,3 +1,18 @@
+export {
+  ConnectedHostRequestError,
+  createWorkflowEngineHost,
+  type ConnectedHostActivation,
+  type ConnectedHostActivationInput,
+  type ConnectedHostRequest,
+  type ConnectedHostResponse,
+  type ConnectedHostTrigger,
+  type ConnectedHostTriggerDeployment,
+  type ConnectedHostTriggerStatus,
+  type ConnectedHostWebhookResult,
+  type WorkflowEngineHost,
+  type WorkflowEngineHostOptions,
+  type WorkflowEngineHostServer,
+} from "./connected-host.js";
 export { matchesCron } from "./cron.js";
 export { digestExecutableWorkflow } from "./digest.js";
 export { createWorkflowEngine } from "./engine.js";
@@ -16,6 +31,12 @@ export type {
 } from "./live-runs.js";
 export { createInMemoryWorkflowEngineStore } from "./memory-store.js";
 export { InvalidWorkflowRunTransitionError } from "./run-state.js";
+export {
+  createWorkflowScheduleTicker,
+  type WorkflowScheduleTicker,
+  type WorkflowScheduleTickerOptions,
+  type WorkflowScheduleTimers,
+} from "./schedule-ticker.js";
 export {
   WorkflowDefinitionVersionConflictError,
   WorkflowRunIdConflictError,

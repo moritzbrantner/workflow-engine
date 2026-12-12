@@ -1,0 +1,608 @@
+import { createHash, timingSafeEqual } from "node:crypto";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+
+import {
+  createWorkflowScheduleTicker,
+  type WorkflowScheduleTicker,
+  type WorkflowScheduleTimers,
+} from "./schedule-ticker.js";
+import { WorkflowValueNotJsonSafeError } from "./store-errors.js";
+import type {
+  ExecutableWorkflow,
+  WorkflowEngine,
+  WorkflowRunRecord,
+  WorkflowTrigger,
+  WorkflowTriggerInput,
+} from "./types.js";
+import { InvalidExecutableWorkflowError } from "./validation.js";
+
+/**
+ * One trigger of Workflow Editor's deployment descriptor (`WorkflowEditorTrigger`). Declared
+ * structurally: the engine has no dependency on the editor.
+ */
+export type ConnectedHostTrigger = {
+  id: string;
+  type: string;
+  enabled?: boolean;
+  inputProfileId?: string;
+  cron?: string;
+  path?: string;
+  method?: string;
+  source?: string;
+  event?: string;
+  filter?: string;
+};
+
+/** Workflow Editor's `WorkflowEditorTriggerDeployment` (format version 1). */
+export type ConnectedHostTriggerDeployment = {
+  format: "workflow-editor.trigger-deployment";
+  version: 1;
+  triggers: Array<{
+    trigger: ConnectedHostTrigger;
+    /** Frozen input values; binding them to runs is workflow-engine#65. */
+    input?: Record<string, unknown>;
+    inputProfile?: { id: string; name: string };
+  }>;
+};
+
+/** Workflow Editor's `WorkflowEditorTriggerStatus`. */
+export type ConnectedHostTriggerStatus = {
+  triggerId: string;
+  state: "active" | "inactive" | "unsupported" | "failed";
+  message?: string;
+  lastOccurrenceAt?: string;
+  lastRunId?: string;
+  runCount?: number;
+};
+
+export type ConnectedHostActivationInput = {
+  workflowId: string;
+  /** The compiled workflow; the editor-side adapter compiles the document before sending it. */
+  workflow: ExecutableWorkflow;
+  deployment: unknown;
+};
+
+export type ConnectedHostActivation = {
+  workflowId: string;
+  workflowVersion?: number;
+  workflowDigest?: string;
+  triggers: ConnectedHostTriggerStatus[];
+};
+
+export type ConnectedHostWebhookResult = {
+  runs: Array<{ runId: string; workflowId: string; triggerId: string }>;
+};
+
+export type ConnectedHostRequest = {
+  method: string;
+  /** Path and query, for example `/v1/workflows/report/triggers`. */
+  url: string;
+  headers: Record<string, string>;
+  body: string;
+};
+
+export type ConnectedHostResponse = {
+  status: number;
+  headers: Record<string, string>;
+  body: string;
+};
+
+export type WorkflowEngineHostOptions = {
+  engine: WorkflowEngine;
+  /** Local bearer token every API and webhook request must present. */
+  token: string;
+  /** Clock the schedule ticker observes; pass the engine's clock. */
+  now?: () => Date;
+  tickIntervalMs?: number;
+  timers?: WorkflowScheduleTimers;
+  /** `Access-Control-Allow-Origin` for a browser-hosted editor; defaults to `*`. */
+  allowedOrigin?: string;
+  /** Largest accepted request body; defaults to 4 MiB. */
+  maxBodyBytes?: number;
+  /** Errors of background work: schedule observations and webhook dispatches. */
+  onError?: (error: unknown) => void;
+};
+
+export type WorkflowEngineHostServer = {
+  url: string;
+  close(): Promise<void>;
+};
+
+export type WorkflowEngineHost = {
+  /** Registers the compiled workflow and its trigger deployment (Workflow Editor `activate`). */
+  activate(input: ConnectedHostActivationInput): ConnectedHostActivation;
+  /** Trigger status of the last activation (Workflow Editor `inspect`). */
+  inspect(workflowId: string): ConnectedHostActivation;
+  /** Transport-free request handler behind the HTTP server. */
+  handle(request: ConnectedHostRequest): Promise<ConnectedHostResponse>;
+  ticker: WorkflowScheduleTicker;
+  /** Serves `handle` over node:http (also in Bun). Port 0 picks a free port. */
+  listen(options?: { port?: number; hostname?: string }): Promise<WorkflowEngineHostServer>;
+};
+
+export class ConnectedHostRequestError extends Error {
+  readonly status: number;
+  readonly details?: unknown;
+
+  constructor(status: number, message: string, details?: unknown) {
+    super(message);
+    this.name = "ConnectedHostRequestError";
+    this.status = status;
+    this.details = details;
+  }
+}
+
+type RegisteredTrigger = {
+  triggerId: string;
+  engineTriggerId?: string;
+  state?: "unsupported" | "failed";
+  message?: string;
+};
+
+type Activation = {
+  workflowVersion: number;
+  workflowDigest: string;
+  triggers: RegisteredTrigger[];
+};
+
+const workflowIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u;
+/** Headers that would carry credentials into stored run input. */
+const credentialHeaders = new Set([
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "x-workflow-engine-token",
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function engineTriggerId(workflowId: string, triggerId: string) {
+  return `${workflowId}:${triggerId}`;
+}
+
+function parseDeployment(value: unknown): ConnectedHostTriggerDeployment {
+  if (
+    !isRecord(value) ||
+    value.format !== "workflow-editor.trigger-deployment" ||
+    value.version !== 1 ||
+    !Array.isArray(value.triggers)
+  ) {
+    throw new ConnectedHostRequestError(
+      400,
+      'deployment must be a "workflow-editor.trigger-deployment" version 1 descriptor.',
+    );
+  }
+  const seen = new Set<string>();
+  value.triggers.forEach((binding: unknown, index) => {
+    const trigger = isRecord(binding) ? binding.trigger : undefined;
+    if (!isRecord(trigger) || typeof trigger.id !== "string" || !trigger.id) {
+      throw new ConnectedHostRequestError(400, `deployment.triggers[${index}] has no trigger id.`);
+    }
+    if (typeof trigger.type !== "string") {
+      throw new ConnectedHostRequestError(400, `Trigger "${trigger.id}" has no type.`);
+    }
+    if (seen.has(trigger.id)) {
+      throw new ConnectedHostRequestError(
+        400,
+        `Trigger id "${trigger.id}" is used more than once.`,
+      );
+    }
+    seen.add(trigger.id);
+  });
+  return value as ConnectedHostTriggerDeployment;
+}
+
+/** Engine registration for a supported trigger, or why this host cannot register it. */
+function toEngineTrigger(
+  trigger: ConnectedHostTrigger,
+  workflow: { workflowId: string; workflowVersion: number },
+): WorkflowTriggerInput | { unsupported: string } {
+  const base = {
+    id: engineTriggerId(workflow.workflowId, trigger.id),
+    workflowId: workflow.workflowId,
+    workflowVersion: workflow.workflowVersion,
+    enabled: trigger.enabled ?? true,
+  };
+  switch (trigger.type) {
+    case "manual":
+      return { ...base, type: "manual" };
+    case "cron":
+      return { ...base, type: "cron", cron: String(trigger.cron ?? "").trim() };
+    case "webhook":
+      return {
+        ...base,
+        type: "webhook",
+        path: String(trigger.path ?? ""),
+        method: trigger.method ?? "POST",
+      };
+    case "event":
+      return {
+        unsupported: `${trigger.source ?? "External"} events are not delivered by this host yet (workflow-engine#64).`,
+      };
+    default:
+      return { unsupported: `Trigger type "${trigger.type}" is not supported by this host.` };
+  }
+}
+
+function lastRunOf(runs: readonly WorkflowRunRecord[]) {
+  let last: WorkflowRunRecord | undefined;
+  for (const run of runs) {
+    if (!last || run.createdAt >= last.createdAt) last = run;
+  }
+  return last;
+}
+
+function bearerToken(headers: Record<string, string>) {
+  const match = /^Bearer\s+(.+)$/iu.exec(headers.authorization ?? "");
+  return match?.[1]?.trim();
+}
+
+function digest(value: string) {
+  return createHash("sha256").update(value).digest();
+}
+
+function parseBody(request: ConnectedHostRequest): unknown {
+  if (request.body === "") return undefined;
+  const contentType = request.headers["content-type"] ?? "";
+  if (!/\bjson\b/iu.test(contentType)) return request.body;
+  try {
+    return JSON.parse(request.body) as unknown;
+  } catch {
+    throw new ConnectedHostRequestError(400, "Request body is not valid JSON.");
+  }
+}
+
+/**
+ * A runnable Workflow Engine host for Workflow Editor's connected-host interface (TECH-003). It
+ * activates compiled workflows with their trigger deployment, reports trigger status, receives
+ * webhooks and runs an independent schedule ticker. The engine (and its injected dispatcher)
+ * comes from the composition root.
+ */
+export function createWorkflowEngineHost(options: WorkflowEngineHostOptions): WorkflowEngineHost {
+  const { engine } = options;
+  if (!options.token) {
+    throw new Error("A Workflow Engine host needs a non-empty token.");
+  }
+  const tokenDigest = digest(options.token);
+  const allowedOrigin = options.allowedOrigin ?? "*";
+  const maxBodyBytes = options.maxBodyBytes ?? 4 * 1024 * 1024;
+  const onError = options.onError ?? (() => {});
+  const activations = new Map<string, Activation>();
+  const ticker = createWorkflowScheduleTicker({
+    engine,
+    ...(options.now ? { now: options.now } : {}),
+    ...(options.tickIntervalMs === undefined ? {} : { intervalMs: options.tickIntervalMs }),
+    ...(options.timers ? { timers: options.timers } : {}),
+    onError,
+  });
+
+  const assertWorkflowId = (workflowId: string) => {
+    if (!workflowIdPattern.test(workflowId)) {
+      throw new ConnectedHostRequestError(
+        400,
+        "workflowId must start with a letter or digit and use letters, digits, '.', '_' or '-'.",
+      );
+    }
+  };
+
+  const statusOf = (
+    registered: RegisteredTrigger,
+    triggers: readonly WorkflowTrigger[],
+    runs: readonly WorkflowRunRecord[],
+  ): ConnectedHostTriggerStatus => {
+    if (registered.state) {
+      return {
+        triggerId: registered.triggerId,
+        state: registered.state,
+        ...(registered.message ? { message: registered.message } : {}),
+      };
+    }
+    const trigger = triggers.find((candidate) => candidate.id === registered.engineTriggerId);
+    const own = runs.filter((run) => run.triggerId === registered.engineTriggerId);
+    const last = lastRunOf(own);
+    const scheduledAt = last?.input.scheduledAt;
+    return {
+      triggerId: registered.triggerId,
+      state: trigger?.enabled ? "active" : "inactive",
+      runCount: own.length,
+      ...(last
+        ? {
+            lastRunId: last.id,
+            lastOccurrenceAt: typeof scheduledAt === "string" ? scheduledAt : last.createdAt,
+          }
+        : {}),
+    };
+  };
+
+  const inspect = (workflowId: string): ConnectedHostActivation => {
+    assertWorkflowId(workflowId);
+    const activation = activations.get(workflowId);
+    if (!activation) return { workflowId, triggers: [] };
+    const triggers = engine.listTriggers();
+    const runs = engine.listRuns();
+    return {
+      workflowId,
+      workflowVersion: activation.workflowVersion,
+      workflowDigest: activation.workflowDigest,
+      triggers: activation.triggers.map((registered) => statusOf(registered, triggers, runs)),
+    };
+  };
+
+  const activate = (input: ConnectedHostActivationInput): ConnectedHostActivation => {
+    assertWorkflowId(input.workflowId);
+    const deployment = parseDeployment(input.deployment);
+    const definition = engine.registerWorkflow({
+      workflowId: input.workflowId,
+      workflow: input.workflow,
+    });
+    const workflow = { workflowId: definition.workflowId, workflowVersion: definition.version };
+    const registered: RegisteredTrigger[] = deployment.triggers.map(({ trigger }) => {
+      const engineInput = toEngineTrigger(trigger, workflow);
+      if ("unsupported" in engineInput) {
+        return { triggerId: trigger.id, state: "unsupported", message: engineInput.unsupported };
+      }
+      try {
+        const saved = engine.registerTrigger(engineInput);
+        return { triggerId: trigger.id, engineTriggerId: saved.id };
+      } catch (error) {
+        return {
+          triggerId: trigger.id,
+          state: "failed",
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+    });
+
+    // A trigger the deployment no longer carries, or that failed to register, stops firing.
+    const current = new Set(registered.flatMap((entry) => entry.engineTriggerId ?? []));
+    const prefix = engineTriggerId(input.workflowId, "");
+    for (const trigger of engine.listTriggers()) {
+      if (
+        trigger.workflowId === input.workflowId &&
+        trigger.id.startsWith(prefix) &&
+        trigger.enabled &&
+        !current.has(trigger.id)
+      ) {
+        engine.registerTrigger({ ...trigger, enabled: false });
+      }
+    }
+
+    activations.set(input.workflowId, {
+      workflowVersion: definition.version,
+      workflowDigest: definition.digest,
+      triggers: registered,
+    });
+    return inspect(input.workflowId);
+  };
+
+  const receiveWebhook = (
+    request: ConnectedHostRequest,
+    path: string,
+    query: Record<string, string>,
+  ): ConnectedHostWebhookResult | undefined => {
+    const method = request.method.toUpperCase();
+    const matches = engine
+      .listTriggers()
+      .some(
+        (trigger) =>
+          trigger.type === "webhook" &&
+          trigger.enabled &&
+          trigger.path === path &&
+          trigger.method === method,
+      );
+    if (!matches) return undefined;
+    const headers = Object.fromEntries(
+      Object.entries(request.headers).filter(([name]) => !credentialHeaders.has(name)),
+    );
+    const body = parseBody(request);
+    // The engine claims and starts each matching run synchronously; the response reports them
+    // without waiting for the (possibly long) dispatch to finish.
+    const before = new Set(engine.listRuns().map((run) => run.id));
+    void engine
+      .handleWebhook({
+        path,
+        method,
+        ...(body === undefined ? {} : { body }),
+        headers,
+        query,
+      })
+      .catch(onError);
+    const started = engine.listRuns().filter((run) => !before.has(run.id));
+    const triggerIds = new Map(
+      [...activations].flatMap(([workflowId, activation]) =>
+        activation.triggers.flatMap((entry) =>
+          entry.engineTriggerId
+            ? [[entry.engineTriggerId, { workflowId, triggerId: entry.triggerId }] as const]
+            : [],
+        ),
+      ),
+    );
+    return {
+      runs: started.map((run) => ({
+        runId: run.id,
+        workflowId: run.workflowId,
+        triggerId: triggerIds.get(run.triggerId ?? "")?.triggerId ?? run.triggerId ?? "",
+      })),
+    };
+  };
+
+  const json = (status: number, value: unknown, extra: Record<string, string> = {}) => ({
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "access-control-allow-origin": allowedOrigin,
+      ...extra,
+    },
+    body: JSON.stringify(value),
+  });
+
+  const authorized = (request: ConnectedHostRequest) => {
+    const presented = bearerToken(request.headers);
+    return presented !== undefined && timingSafeEqual(digest(presented), tokenDigest);
+  };
+
+  const route = (request: ConnectedHostRequest): ConnectedHostResponse => {
+    const url = new URL(request.url, "http://host.invalid");
+    const method = request.method.toUpperCase();
+    const path = url.pathname;
+
+    if (method === "OPTIONS") {
+      return {
+        status: 204,
+        headers: {
+          "access-control-allow-origin": allowedOrigin,
+          "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+          "access-control-allow-headers": "authorization, content-type",
+          "access-control-max-age": "600",
+        },
+        body: "",
+      };
+    }
+    if (path === "/v1/health" && method === "GET") {
+      return json(200, { ok: true, service: "workflow-engine" });
+    }
+    if (!authorized(request)) {
+      return json(
+        401,
+        { error: "Missing or invalid bearer token." },
+        { "www-authenticate": "Bearer" },
+      );
+    }
+
+    if (path.startsWith("/v1/webhooks/")) {
+      const webhookPath = path.slice("/v1/webhooks".length);
+      const query = Object.fromEntries(url.searchParams);
+      const result = receiveWebhook(request, webhookPath, query);
+      return result
+        ? json(202, result)
+        : json(404, { error: `No enabled webhook trigger listens for ${method} ${webhookPath}.` });
+    }
+
+    const workflowRoute = /^\/v1\/workflows\/([^/]+)\/(activation|triggers)$/u.exec(path);
+    if (workflowRoute) {
+      const workflowId = decodeURIComponent(workflowRoute[1] ?? "");
+      if (workflowRoute[2] === "activation" && method === "PUT") {
+        const body = parseBody(request);
+        if (!isRecord(body) || !isRecord(body.workflow)) {
+          throw new ConnectedHostRequestError(
+            400,
+            "Expected a JSON body { workflow, deployment } with the compiled workflow.",
+          );
+        }
+        return json(
+          200,
+          activate({
+            workflowId,
+            workflow: body.workflow as ExecutableWorkflow,
+            deployment: body.deployment,
+          }),
+        );
+      }
+      if (workflowRoute[2] === "triggers" && method === "GET") {
+        return json(200, inspect(workflowId));
+      }
+      return json(405, { error: `${method} is not allowed on ${path}.` });
+    }
+
+    const runRoute = /^\/v1\/runs\/([^/]+)$/u.exec(path);
+    if (runRoute && method === "GET") {
+      const run = engine.getRun(decodeURIComponent(runRoute[1] ?? ""));
+      return run ? json(200, run) : json(404, { error: "Run not found." });
+    }
+
+    return json(404, { error: `No route for ${method} ${path}.` });
+  };
+
+  const handle = async (request: ConnectedHostRequest): Promise<ConnectedHostResponse> => {
+    try {
+      return route(request);
+    } catch (error) {
+      if (error instanceof ConnectedHostRequestError) {
+        return json(error.status, {
+          error: error.message,
+          ...(error.details === undefined ? {} : { details: error.details }),
+        });
+      }
+      if (error instanceof InvalidExecutableWorkflowError) {
+        return json(400, { error: error.message, diagnostics: error.diagnostics });
+      }
+      if (error instanceof WorkflowValueNotJsonSafeError) {
+        return json(400, { error: error.message });
+      }
+      onError(error);
+      return json(500, { error: error instanceof Error ? error.message : String(error) });
+    }
+  };
+
+  const readBody = (message: IncomingMessage) =>
+    new Promise<string | undefined>((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      message.on("data", (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > maxBodyBytes) {
+          resolve(undefined);
+          message.resume();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      message.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+      message.on("error", reject);
+    });
+
+  const serve = async (message: IncomingMessage, response: ServerResponse) => {
+    const body = await readBody(message);
+    const result =
+      body === undefined
+        ? json(413, { error: `Request body exceeds ${maxBodyBytes} bytes.` })
+        : await handle({
+            method: message.method ?? "GET",
+            url: message.url ?? "/",
+            headers: Object.fromEntries(
+              Object.entries(message.headers).flatMap(([name, value]) =>
+                value === undefined
+                  ? []
+                  : [[name, Array.isArray(value) ? value.join(", ") : value]],
+              ),
+            ),
+            body,
+          });
+    response.writeHead(result.status, result.headers);
+    response.end(result.body);
+  };
+
+  return {
+    activate,
+    inspect,
+    handle,
+    ticker,
+    listen({ port = 0, hostname = "127.0.0.1" } = {}) {
+      const server = createServer((message, response) => {
+        serve(message, response).catch((error: unknown) => {
+          onError(error);
+          if (!response.headersSent) response.writeHead(500);
+          response.end();
+        });
+      });
+      return new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(port, hostname, () => {
+          const address = server.address() as AddressInfo;
+          const host = address.family === "IPv6" ? `[${address.address}]` : address.address;
+          resolve({
+            url: `http://${host}:${address.port}`,
+            close: () =>
+              new Promise<void>((done, fail) => {
+                server.close((error) => (error ? fail(error) : done()));
+                server.closeAllConnections();
+              }),
+          });
+        });
+      });
+    },
+  };
+}
