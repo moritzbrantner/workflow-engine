@@ -9,3 +9,5 @@ A **run record** pins the exact workflow version and digest it dispatched, carri
 A **dispatcher** is the engine/runner boundary. `workflow-runner` satisfies this interface structurally, so `workflow-engine` has no source or package dependency on the private runner repository.
 
 A **durable store** is still an engine-owned adapter. The built-in file store is for restart-safe local/single-process deployments; distributed queue or worker semantics remain outside the store contract.
+
+An **artifact** is a binary value from a succeeded run's output. The engine-owned **artifact store** retains its exact bytes beside the durable store; the run record keeps only a JSON-safe **artifact reference** (media type, size, SHA-256 and provenance: run, producing node and port, attempt, workflow version). A run is **simulated** when its dispatcher reports mocked operations, and its results and artifacts carry that label.

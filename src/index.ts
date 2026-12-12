@@ -14,6 +14,18 @@ export {
   type WorkflowEngineHostOptions,
   type WorkflowEngineHostServer,
 } from "./connected-host.js";
+export { createFileWorkflowArtifactStore } from "./artifact-file-store.js";
+export {
+  createInMemoryWorkflowArtifactStore,
+  sha256Hex,
+  WorkflowArtifactConflictError,
+  workflowRunResults,
+  type WorkflowArtifactProvenance,
+  type WorkflowArtifactReference,
+  type WorkflowArtifactStore,
+  type WorkflowRunEvidence,
+  type WorkflowRunResults,
+} from "./artifacts.js";
 export { matchesCron } from "./cron.js";
 export { eventFilterPattern } from "./events.js";
 export { digestExecutableWorkflow } from "./digest.js";
@@ -71,6 +83,7 @@ export type {
   WorkflowRunDispatchObserver,
   WorkflowRunDispatchRequest,
   WorkflowRunDispatchResult,
+  WorkflowRunDispatchResultBase,
   WorkflowRunDispatcher,
   WorkflowRunFailureKind,
   WorkflowRunRecord,

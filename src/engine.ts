@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
+import {
+  createInMemoryWorkflowArtifactStore,
+  isWorkflowArtifactId,
+  retainRunArtifacts,
+  workflowRunResults,
+} from "./artifacts.js";
 import { matchesCron } from "./cron.js";
 import { digestExecutableWorkflow } from "./digest.js";
 import {
@@ -50,6 +56,7 @@ import { assertExecutableWorkflow } from "./validation.js";
 
 export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEngine {
   const store = options.store ?? createInMemoryWorkflowEngineStore();
+  const artifacts = options.artifacts ?? createInMemoryWorkflowArtifactStore();
   const now = options.now ?? (() => new Date());
   const createId = options.createId ?? randomUUID;
 
@@ -149,16 +156,18 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
         },
         { onEvent: (event) => liveRuns.observe(runId, event) },
       );
-      // Durable stores persist JSON; a result they cannot store faithfully is parked as a
-      // manual interruption below instead of being silently altered or replayed.
-      if (result.status === "succeeded") {
-        assertOptionalJsonSafe(result.output, "output");
+      const finishedAt = now().toISOString();
+      if (run.simulated === true || result.simulated === true) {
+        run = { ...run, simulated: true };
       }
       if (result.status === "failed") {
         assertOptionalJsonSafe(result.error, "error");
       }
-      assertOptionalJsonSafe(result.events, "events");
-      const finishedAt = now().toISOString();
+      if (result.status !== "succeeded") {
+        // Durable stores persist JSON; a result they cannot store faithfully is parked as a
+        // manual interruption below instead of being silently altered or replayed.
+        assertOptionalJsonSafe(result.events, "events");
+      }
       if (result.status === "suspended") {
         assertOptionalJsonSafe(result.checkpoint, "checkpoint");
         run = {
@@ -168,11 +177,25 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
           ...(result.events ? { events: clone(result.events) } : {}),
         };
       } else if (result.status === "succeeded") {
+        // Binary outputs are retained host-side before the run is persisted; the record keeps
+        // only their JSON-safe references.
+        const retained = retainRunArtifacts({
+          store: artifacts,
+          workflow: definition.workflow,
+          run,
+          output: result.output,
+          events: result.events,
+          simulated: run.simulated === true,
+          finishedAt,
+        });
         run = {
           ...run,
           status: "succeeded",
-          output: clone(result.output),
-          ...(result.events ? { events: clone(result.events) } : {}),
+          output: clone(retained.output),
+          ...(retained.events ? { events: clone(retained.events) } : {}),
+          ...(retained.artifacts.length > 0
+            ? { artifacts: [...(run.artifacts ?? []), ...retained.artifacts] }
+            : {}),
           finishedAt,
         };
       } else if (result.status === "cancelled") {
@@ -605,6 +628,19 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
     },
     listRuns() {
       return store.listRuns();
+    },
+    getRunResults(runId) {
+      const run = store.getRun(runId);
+      return run ? workflowRunResults(run) : undefined;
+    },
+    listArtifacts() {
+      return artifacts.listArtifacts();
+    },
+    readArtifact(artifactId) {
+      if (!isWorkflowArtifactId(artifactId)) return undefined;
+      const artifact = artifacts.getArtifact(artifactId);
+      const bytes = artifact && artifacts.readArtifact(artifactId);
+      return artifact && bytes ? { artifact, bytes } : undefined;
     },
     listWorkflowVersions(workflowId) {
       return store.listDefinitions(workflowId);
