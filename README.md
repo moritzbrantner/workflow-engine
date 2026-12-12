@@ -4,7 +4,7 @@ Workflow orchestration service for versioned definitions, triggers, runs, schedu
 
 ## MVP
 
-The engine stores immutable compiled workflow versions and run history behind a `WorkflowEngineStore`, supports manual, webhook, and five-field UTC cron triggers, and dispatches runs through a small structural `WorkflowRunDispatcher` interface. It ships both an in-memory store and an atomic local JSON store for restart-safe single-process use.
+The engine stores immutable compiled workflow versions and run history behind a `WorkflowEngineStore`, supports manual, webhook, five-field UTC cron and external event (file arrival, repository) triggers, and dispatches runs through a small structural `WorkflowRunDispatcher` interface. It ships both an in-memory store and an atomic local JSON store for restart-safe single-process use.
 
 `workflow-runner` satisfies that dispatcher interface directly, but this repository intentionally does not depend on it. The composition root can install/import both and wire them together:
 
@@ -43,13 +43,44 @@ engine.registerTrigger({
 
 Each run the trigger starts is dispatched with these values and the occurrence data laid over them, in one flat object. The occurrence data wins when a key appears in both:
 
-| Trigger   | Occurrence data                                     | Run input for `{ currency: "EUR" }`                            |
-| --------- | --------------------------------------------------- | -------------------------------------------------------------- |
-| `cron`    | `scheduledAt`, the UTC minute                       | `{ currency: "EUR", scheduledAt: "2026-12-13T08:00:00.000Z" }` |
-| `webhook` | `body` (when sent), `headers`, `query`              | `{ currency: "EUR", body, headers, query }`                    |
-| `manual`  | the input passed to `fireTrigger(triggerId, input)` | `{ currency: "EUR", ...input }`                                |
+| Trigger   | Occurrence data                                                       | Run input for `{ currency: "EUR" }`                            |
+| --------- | --------------------------------------------------------------------- | -------------------------------------------------------------- |
+| `cron`    | `scheduledAt`, the UTC minute                                         | `{ currency: "EUR", scheduledAt: "2026-12-13T08:00:00.000Z" }` |
+| `webhook` | `body` (when sent), `headers`, `query`                                | `{ currency: "EUR", body, headers, query }`                    |
+| `manual`  | the input passed to `fireTrigger(triggerId, input)`                   | `{ currency: "EUR", ...input }`                                |
+| `event`   | `event` (source, name, occurrence id, subject), `payload` (when sent) | `{ currency: "EUR", event, payload }`                          |
 
 The run record stores exactly the input the dispatcher received. Values must be JSON-safe plain objects and are copied at registration, so re-registering the trigger with new values affects only later occurrences, and earlier run records keep their inputs. Trigger inputs are ordinary stored values: do not put secrets in them.
+
+### Event triggers
+
+An `event` trigger mirrors Workflow Editor's `event` trigger: a `source` (for example `file` or `repository`), an `event` name within it (for example `created` or `push`) and an optional `filter`.
+
+```ts
+engine.registerTrigger({
+  type: "event",
+  workflowId: "ingest",
+  source: "file",
+  event: "created",
+  filter: "incoming/**/*.csv",
+});
+
+await engine.handleEvent({
+  source: "file",
+  event: "created",
+  occurrenceId: "incoming/2026/sales.csv@1765616400000",
+  subject: "incoming/2026/sales.csv",
+  payload: { path: "incoming/2026/sales.csv", size: 1024 },
+});
+```
+
+The engine does not watch a filesystem or a Git provider. A host adapter observes events and delivers each one through `engine.handleEvent(occurrence)`, or over HTTP through the connected host's `POST /v1/events`.
+
+- **Matching:** `source` and `event` match exactly. The `filter` is a glob matched against the occurrence's `subject`: `*` and `?` stay within one `/` segment and `**` spans segments. Without a filter every occurrence of that source and event matches; with one, an occurrence without a `subject` does not.
+- **Subjects:** a file adapter sends the arrived path relative to its watched root; a repository adapter sends the full ref, for example `refs/heads/main`.
+- **Occurrence id:** the observer's stable id for the occurrence, for example a provider delivery id or a path with its modification time. Each trigger dispatches at most one run per occurrence id. The store admits one run per idempotency key (`event:` plus a digest of trigger id and occurrence id), so redelivering an occurrence dispatches nothing. This holds for concurrent deliveries, for other engines sharing the store, and after a restart with the file store. A new id for the same file is a new arrival.
+- **Disabled triggers** never fire. An occurrence delivered while a trigger is disabled is not claimed for it.
+- `handleEvent` claims and starts every matching run before awaiting any dispatch, then resolves with the runs this call started. It returns `[]` when nothing matched or every match already saw the occurrence.
 
 The engine remains deliberately single-process by default. The store and dispatcher are explicit boundaries so queue-backed dispatch or another durable store can be added without changing workflow documents.
 
@@ -96,7 +127,7 @@ Configure it with these environment variables:
 
 | Variable                         | Default                    | Meaning                                                                        |
 | -------------------------------- | -------------------------- | ------------------------------------------------------------------------------ |
-| `WORKFLOW_ENGINE_HOST_TOKEN`     | random, printed at startup | Bearer token for every API and webhook request                                 |
+| `WORKFLOW_ENGINE_HOST_TOKEN`     | random, printed at startup | Bearer token for every API, webhook and event request                          |
 | `WORKFLOW_ENGINE_HOST_PORT`      | `8790`                     | Port                                                                           |
 | `WORKFLOW_ENGINE_HOST_ADDRESS`   | `127.0.0.1`                | Bind address                                                                   |
 | `WORKFLOW_ENGINE_STATE_FILE`     | in-memory                  | Path of the durable JSON store                                                 |
@@ -113,12 +144,13 @@ export const createDispatcher = () => createWorkflowRunner();
 
 Every route except `GET /v1/health` and the CORS preflight needs `Authorization: Bearer <token>`:
 
-| Route                                      | Body / result                                                                                                                                                                                |
-| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `PUT /v1/workflows/:workflowId/activation` | Body `{ workflow, deployment }`: the compiled workflow and the editor's `workflow-editor.trigger-deployment` descriptor. Returns `{ workflowId, workflowVersion, workflowDigest, triggers }` |
-| `GET /v1/workflows/:workflowId/triggers`   | The same shape for the last activation; `triggers` is `[]` before any activation                                                                                                             |
-| `<METHOD> /v1/webhooks/<trigger path>`     | `202 { runs: [{ runId, workflowId, triggerId }] }` without waiting for the runs to finish; `404` when no enabled trigger matches                                                             |
-| `GET /v1/runs/:runId`                      | The run record                                                                                                                                                                               |
+| Route                                      | Body / result                                                                                                                                                                                                                                                     |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PUT /v1/workflows/:workflowId/activation` | Body `{ workflow, deployment }`: the compiled workflow and the editor's `workflow-editor.trigger-deployment` descriptor. Returns `{ workflowId, workflowVersion, workflowDigest, triggers }`                                                                      |
+| `GET /v1/workflows/:workflowId/triggers`   | The same shape for the last activation; `triggers` is `[]` before any activation                                                                                                                                                                                  |
+| `<METHOD> /v1/webhooks/<trigger path>`     | `202 { runs: [{ runId, workflowId, triggerId }] }` without waiting for the runs to finish; `404` when no enabled trigger matches                                                                                                                                  |
+| `POST /v1/events`                          | JSON body `{ source, event, occurrenceId, subject?, payload? }` from a host adapter. `202 { runs: [{ runId, workflowId, triggerId }] }` without waiting; `runs` is `[]` when nothing matched or the occurrence was already delivered; `400` for a malformed event |
+| `GET /v1/runs/:runId`                      | The run record                                                                                                                                                                                                                                                    |
 
 Each entry in `triggers` has Workflow Editor's `WorkflowEditorTriggerStatus` shape: `triggerId`, `state` (`active`, `inactive`, `unsupported` or `failed`), plus `runCount`, `lastRunId`, `lastOccurrenceAt` and `message` when known.
 
@@ -127,7 +159,7 @@ Activation behaves like this:
 - It registers the workflow (a changed digest becomes a new version) and pins every trigger to that version.
 - Engine trigger ids are namespaced as `<workflowId>:<triggerId>`.
 - A trigger the new deployment drops, or one that fails to register, is disabled.
-- `event` triggers (file arrival, repository) are reported `unsupported` until #64.
+- `event` triggers (file arrival, repository event) of any source are registered. A host adapter delivers their occurrences through `POST /v1/events` (see [Event triggers](#event-triggers)). The demo host does not watch a directory or a Git provider itself.
 - Each deployment entry's frozen `input` is registered with its trigger, so every run the trigger starts receives it (see [Trigger input values](#trigger-input-values)). Re-activating with changed values affects only later occurrences.
 - Trigger status reflects activations since the host started. After a restart, activate again; triggers in a file store keep firing meanwhile.
 - Webhook paths are global, so two workflows on the same path both fire. Webhook headers reach run input without credential headers.

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 
 import { assertValidCron } from "./cron.js";
 import { stableStringify } from "./digest.js";
+import { assertEventTriggerFields } from "./events.js";
 import { assertJsonSafe, clone } from "./json-value.js";
 import type { WorkflowTrigger, WorkflowTriggerInput } from "./types.js";
 
@@ -33,6 +34,19 @@ export function normalizeTrigger(
         path: input.path,
         method: (input.method ?? "POST").toUpperCase(),
       };
+    case "event":
+      assertEventTriggerFields(input);
+      return {
+        ...base,
+        type: "event",
+        source: input.source,
+        event: input.event,
+        ...(input.filter === undefined ? {} : { filter: input.filter }),
+      };
+    default:
+      throw new Error(
+        `Trigger type "${String((input as { type?: unknown }).type)}" is not supported.`,
+      );
   }
 }
 

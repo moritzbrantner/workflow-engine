@@ -168,11 +168,7 @@ test("an editor deployment descriptor activates over HTTP and inspect reports it
     { triggerId: "nightly", state: "active", runCount: 0 },
     { triggerId: "sales", state: "active", runCount: 0 },
     { triggerId: "paused", state: "inactive", runCount: 0 },
-    {
-      triggerId: "arrivals",
-      state: "unsupported",
-      message: "file events are not delivered by this host yet (workflow-engine#64).",
-    },
+    { triggerId: "arrivals", state: "active", runCount: 0 },
     { triggerId: "by-hand", state: "active", runCount: 0 },
   ];
   assert.deepEqual(activated.body, {
@@ -190,8 +186,23 @@ test("an editor deployment descriptor activates over HTTP and inspect reports it
       ["sales-report:nightly", 1, true],
       ["sales-report:sales", 1, true],
       ["sales-report:paused", 1, false],
+      ["sales-report:arrivals", 1, true],
       ["sales-report:by-hand", 1, true],
     ],
+  );
+  assert.deepEqual(
+    engine.listTriggers().find((trigger) => trigger.id === "sales-report:arrivals"),
+    {
+      id: "sales-report:arrivals",
+      workflowId: "sales-report",
+      workflowVersion: 1,
+      enabled: true,
+      input: { currency: "EUR" },
+      type: "event",
+      source: "file",
+      event: "created",
+      filter: "incoming/*",
+    },
   );
 
   // A malformed descriptor or workflow is rejected without registering anything new.
@@ -307,6 +318,100 @@ test("a webhook fires once and a disabled trigger never fires", async () => {
   assert.equal(run.status, 200);
   assert.equal(run.body.status, "running");
   runner.settle(request!.runId);
+});
+
+test("delivered file and repository events dispatch once over HTTP", async () => {
+  const { activate, inspect, call, runner, engine } = await startHost();
+  const withEvents = {
+    ...deployment,
+    triggers: [
+      ...deployment.triggers,
+      {
+        trigger: {
+          id: "releases",
+          type: "event",
+          source: "repository",
+          event: "push",
+          filter: "refs/heads/main",
+        },
+        input: { channel: "release" },
+      },
+      {
+        trigger: {
+          id: "muted",
+          type: "event",
+          source: "repository",
+          event: "push",
+          enabled: false,
+        },
+        input: {},
+      },
+    ],
+  };
+  await activate({ workflow, deployment: withEvents });
+
+  const arrival = {
+    source: "file",
+    event: "created",
+    occurrenceId: "incoming/sales.csv@1765616400000",
+    subject: "incoming/sales.csv",
+    payload: { path: "incoming/sales.csv", size: 512 },
+  };
+  const delivered = await call("POST", "/v1/events", arrival);
+  assert.equal(delivered.status, 202);
+  assert.deepEqual(delivered.body, {
+    runs: [{ runId: runner.requests[0]?.runId, workflowId: "sales-report", triggerId: "arrivals" }],
+  });
+  assert.deepEqual(runner.requests[0]?.input, {
+    currency: "EUR",
+    event: {
+      source: "file",
+      event: "created",
+      occurrenceId: arrival.occurrenceId,
+      subject: arrival.subject,
+    },
+    payload: arrival.payload,
+  });
+
+  // The adapter redelivering the same occurrence dispatches nothing, even mid-run.
+  assert.deepEqual((await call("POST", "/v1/events", arrival)).body, { runs: [] });
+  assert.equal(runner.requests.length, 1);
+
+  // A repository push reaches only the enabled trigger whose ref filter matches.
+  const push = {
+    source: "repository",
+    event: "push",
+    occurrenceId: "delivery-1",
+    subject: "refs/heads/main",
+    payload: { after: "c0ffee" },
+  };
+  const pushed = await call("POST", "/v1/events", push);
+  assert.deepEqual(pushed.body, {
+    runs: [{ runId: runner.requests[1]?.runId, workflowId: "sales-report", triggerId: "releases" }],
+  });
+  assert.equal(runner.requests[1]?.input?.channel, "release");
+  const otherBranch = { ...push, occurrenceId: "delivery-2", subject: "refs/heads/dev" };
+  assert.deepEqual((await call("POST", "/v1/events", otherBranch)).body, { runs: [] });
+  const otherFile = { ...arrival, occurrenceId: "x", subject: "outgoing/sales.csv" };
+  assert.deepEqual((await call("POST", "/v1/events", otherFile)).body, { runs: [] });
+  assert.equal(runner.requests.length, 2);
+
+  // Malformed, unauthenticated and wrong-method deliveries are rejected.
+  assert.equal((await call("POST", "/v1/events", { ...arrival, occurrenceId: "" })).status, 400);
+  assert.equal((await call("POST", "/v1/events", ["not", "an", "event"])).status, 400);
+  assert.equal((await call("POST", "/v1/events", arrival, "wrong")).status, 401);
+  assert.equal((await call("GET", "/v1/events")).status, 405);
+  assert.equal(runner.requests.length, 2);
+
+  const statuses = Object.fromEntries((await inspect()).triggers.map((s) => [s.triggerId, s]));
+  assert.equal(statuses.arrivals?.runCount, 1);
+  assert.equal(statuses.arrivals?.lastRunId, runner.requests[0]?.runId);
+  assert.equal(statuses.releases?.runCount, 1);
+  assert.deepEqual(statuses.muted, { triggerId: "muted", state: "inactive", runCount: 0 });
+
+  for (const runId of runner.activeRunIds()) runner.settle(runId);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(engine.getRun(runner.requests[0]!.runId)?.status, "succeeded");
 });
 
 test("re-activation pins a new version and stops triggers the deployment dropped", async () => {
