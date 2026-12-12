@@ -2,7 +2,7 @@
 
 A **workflow definition** is an immutable registered copy of one compiled workflow. A changed digest creates a new monotonically increasing version; registering the same definition again is idempotent.
 
-A **trigger** references a workflow and optionally pins a version. Unpinned triggers resolve the latest version when they fire.
+A **trigger** references a workflow and optionally pins a version. Unpinned triggers resolve the latest version when they fire. A trigger may carry frozen **trigger input values**; each run it starts receives them with the occurrence data (scheduled time, webhook request, manual caller input) laid over them, and occurrence fields win on a key collision.
 
 A **run record** pins the exact workflow version and digest it dispatched, carries one stable idempotency key across dispatch attempts, and has monotonic lifecycle transitions. `interrupted` means a dispatch attempt ended without a trustworthy workflow result; only interruptions explicitly proven `not-dispatched` are automatically retryable. A persisted `running` record is treated as ambiguous during recovery and is not mutated or replayed automatically because a different engine instance may still own it. The engine supports manual, webhook, and five-field UTC cron triggers.
 

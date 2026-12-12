@@ -22,7 +22,12 @@ import {
   WorkflowRunIdempotencyConflictError,
   WorkflowValueNotJsonSafeError,
 } from "./store-errors.js";
-import { normalizeTrigger, scheduledMinute, scheduleIdempotencyKey } from "./triggers.js";
+import {
+  normalizeTrigger,
+  scheduledMinute,
+  scheduleIdempotencyKey,
+  triggerRunInput,
+} from "./triggers.js";
 import type {
   CronWorkflowTrigger,
   StartWorkflowRunInput,
@@ -395,7 +400,7 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
           ? {}
           : { workflowVersion: trigger.workflowVersion }),
         triggerId: trigger.id,
-        input,
+        input: triggerRunInput(trigger, input),
       });
     },
 
@@ -422,11 +427,11 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
               ? {}
               : { workflowVersion: trigger.workflowVersion }),
             triggerId: trigger.id,
-            input: {
+            input: triggerRunInput(trigger, {
               ...(request.body === undefined ? {} : { body: request.body }),
               headers: request.headers ?? {},
               query: request.query ?? {},
-            },
+            }),
           }),
         ),
       );
@@ -461,7 +466,7 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
               : { workflowVersion: trigger.workflowVersion }),
             triggerId: trigger.id,
             idempotencyKey: claim.idempotencyKey,
-            input: { scheduledAt },
+            input: triggerRunInput(trigger, { scheduledAt }),
           });
           if (!store.claimScheduleRun(claim, queuedRun)) {
             continue;
