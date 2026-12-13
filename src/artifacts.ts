@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 
+import { InvalidWorkflowRunRequestError } from "./engine-errors.js";
 import { assertOptionalJsonSafe, clone } from "./json-value.js";
 import type {
   ExecutableWorkflow,
@@ -335,6 +336,71 @@ export function retainRunArtifacts(input: RetainRunArtifactsInput): RetainedRunA
     input.store.saveArtifact(reference, bytes);
   }
   return { output, events, artifacts: retained.map(({ reference }) => clone(reference)) };
+}
+
+/**
+ * Whether an input value is an artifact reference the engine resolves to bytes: Workflow Editor's
+ * `WorkflowExecutionArtifact` shape, `{ kind: "artifact", artifactId, provenance, ... }`.
+ */
+function isArtifactInput(
+  value: unknown,
+): value is Record<string, unknown> & { artifactId: string } {
+  return (
+    isPlainRecord(value) &&
+    value.kind === "artifact" &&
+    typeof value.artifactId === "string" &&
+    isPlainRecord(value.provenance)
+  );
+}
+
+/** The retained bytes an input reference names, checked against the reference and the store. */
+function artifactInputBytes(
+  store: WorkflowArtifactStore,
+  reference: Record<string, unknown> & { artifactId: string },
+  path: string,
+): Uint8Array {
+  const { artifactId } = reference;
+  const retained = isWorkflowArtifactId(artifactId) ? store.getArtifact(artifactId) : undefined;
+  if (!retained) {
+    throw new InvalidWorkflowRunRequestError(path, `artifact ${artifactId} is not retained.`);
+  }
+  if (
+    (reference.sha256 !== undefined && reference.sha256 !== retained.sha256) ||
+    (reference.byteLength !== undefined && reference.byteLength !== retained.byteLength)
+  ) {
+    throw new InvalidWorkflowRunRequestError(
+      path,
+      `artifact ${artifactId} is retained with a different size or SHA-256 than the reference.`,
+    );
+  }
+  const bytes = store.readArtifact(artifactId);
+  if (!bytes || bytes.byteLength !== retained.byteLength || sha256Hex(bytes) !== retained.sha256) {
+    throw new InvalidWorkflowRunRequestError(
+      path,
+      `the retained bytes of artifact ${artifactId} are missing or no longer match their SHA-256.`,
+    );
+  }
+  return bytes;
+}
+
+/**
+ * Replaces every artifact reference in a run's JSON input with the exact retained bytes
+ * (`Uint8Array`) for the dispatcher. The run record keeps the references; this copy is built for
+ * each dispatch attempt. Throws InvalidWorkflowRunRequestError for an unknown or stale reference.
+ */
+export function resolveArtifactInputs(
+  store: WorkflowArtifactStore,
+  input: Record<string, unknown>,
+): Record<string, unknown> {
+  const resolve = (value: unknown, path: string): unknown => {
+    if (isArtifactInput(value)) return artifactInputBytes(store, value, path);
+    if (Array.isArray(value)) return value.map((item, index) => resolve(item, `${path}[${index}]`));
+    if (!isPlainRecord(value)) return value;
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [key, resolve(item, `${path}.${key}`)]),
+    );
+  };
+  return resolve(input, "input") as Record<string, unknown>;
 }
 
 /** Workflow Editor's `WorkflowExecutionEvidence`. */

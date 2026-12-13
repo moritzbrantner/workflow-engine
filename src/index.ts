@@ -31,6 +31,7 @@ export { eventFilterPattern } from "./events.js";
 export { digestExecutableWorkflow } from "./digest.js";
 export { createWorkflowEngine } from "./engine.js";
 export {
+  InvalidWorkflowRunRequestError,
   WorkflowDispatchError,
   WorkflowTaskNotPendingError,
   WorkflowTaskResponseInvalidError,
@@ -68,6 +69,7 @@ export type {
   RegisterWorkflowInput,
   RespondToWorkflowTaskInput,
   StartWorkflowRunInput,
+  SubmittedWorkflowRun,
   WebhookRequest,
   WebhookWorkflowTrigger,
   WorkflowDefinition,
@@ -86,6 +88,7 @@ export type {
   WorkflowRunDispatchResultBase,
   WorkflowRunDispatcher,
   WorkflowRunFailureKind,
+  WorkflowRunMode,
   WorkflowRunRecord,
   WorkflowRunRecoveryDisposition,
   WorkflowRunStatus,

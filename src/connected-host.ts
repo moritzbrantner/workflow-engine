@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 
 import { sha256Hex } from "./artifacts.js";
+import { InvalidWorkflowRunRequestError } from "./engine-errors.js";
 import {
   createWorkflowScheduleTicker,
   type WorkflowScheduleTicker,
@@ -13,6 +14,7 @@ import type {
   ExecutableWorkflow,
   WorkflowEngine,
   WorkflowEventOccurrence,
+  WorkflowRunMode,
   WorkflowRunRecord,
   WorkflowTrigger,
   WorkflowTriggerInput,
@@ -274,9 +276,9 @@ function parseBody(request: ConnectedHostRequest): unknown {
 /**
  * A runnable Workflow Engine host for Workflow Editor's connected-host interface (TECH-003). It
  * activates compiled workflows with their trigger deployment, reports trigger status, receives
- * webhooks and delivered events, serves run results and retained artifact bytes, and runs an
- * independent schedule ticker. The engine (and its injected dispatcher) comes from the
- * composition root.
+ * webhooks and delivered events, starts manual runs with typed inputs, serves run results and
+ * retained artifact bytes, and runs an independent schedule ticker. The engine (and its injected
+ * dispatcher) comes from the composition root.
  */
 export function createWorkflowEngineHost(options: WorkflowEngineHostOptions): WorkflowEngineHost {
   const { engine } = options;
@@ -478,6 +480,65 @@ export function createWorkflowEngineHost(options: WorkflowEngineHostOptions): Wo
     };
   };
 
+  /**
+   * Starts one run of a registered workflow with the caller's input, without touching triggers.
+   * The run uses the version of the last activation, else the latest registered one, unless the
+   * body pins `workflowVersion`. The response does not wait for the dispatch to finish.
+   */
+  const startManualRun = (workflowId: string, request: ConnectedHostRequest) => {
+    assertWorkflowId(workflowId);
+    const body = parseBody(request) ?? {};
+    if (!isRecord(body)) {
+      throw new ConnectedHostRequestError(
+        400,
+        "Expected a JSON body { input?, mode?, maxWorkers?, workflowVersion? }.",
+      );
+    }
+    if (body.input !== undefined && !isRecord(body.input)) {
+      throw new ConnectedHostRequestError(400, "input must be a JSON object of input values.");
+    }
+    if (body.mode !== undefined && body.mode !== "real" && body.mode !== "simulated") {
+      throw new ConnectedHostRequestError(400, 'mode must be "real" or "simulated".');
+    }
+    if (
+      body.maxWorkers !== undefined &&
+      !(Number.isSafeInteger(body.maxWorkers) && (body.maxWorkers as number) > 0)
+    ) {
+      throw new ConnectedHostRequestError(400, "maxWorkers must be a positive whole number.");
+    }
+    if (body.workflowVersion !== undefined && !Number.isSafeInteger(body.workflowVersion)) {
+      throw new ConnectedHostRequestError(400, "workflowVersion must be a whole number.");
+    }
+    const versions = engine.listWorkflowVersions(workflowId);
+    if (versions.length === 0) {
+      return json(404, { error: `Workflow ${workflowId} is not registered.` });
+    }
+    const workflowVersion =
+      (body.workflowVersion as number | undefined) ??
+      activations.get(workflowId)?.workflowVersion ??
+      versions.at(-1)?.version;
+    if (!versions.some((definition) => definition.version === workflowVersion)) {
+      return json(404, {
+        error: `Workflow ${workflowId} version ${String(workflowVersion)} is not registered.`,
+      });
+    }
+    const mode = body.mode as WorkflowRunMode | undefined;
+    const { run, completion } = engine.submitRun({
+      workflowId,
+      ...(workflowVersion === undefined ? {} : { workflowVersion }),
+      input: (body.input as Record<string, unknown> | undefined) ?? {},
+      ...(mode ? { mode } : {}),
+      ...(body.maxWorkers === undefined ? {} : { maxWorkers: body.maxWorkers as number }),
+    });
+    void completion.catch(onError);
+    return json(202, {
+      runId: run.id,
+      workflowId: run.workflowId,
+      workflowVersion: run.workflowVersion,
+      mode: run.simulated ? "simulated" : "real",
+    });
+  };
+
   const json = (status: number, value: unknown, extra: Record<string, string> = {}) => ({
     status,
     headers: {
@@ -566,9 +627,12 @@ export function createWorkflowEngineHost(options: WorkflowEngineHostOptions): Wo
         : json(404, { error: `No enabled webhook trigger listens for ${method} ${webhookPath}.` });
     }
 
-    const workflowRoute = /^\/v1\/workflows\/([^/]+)\/(activation|triggers)$/u.exec(path);
+    const workflowRoute = /^\/v1\/workflows\/([^/]+)\/(activation|triggers|runs)$/u.exec(path);
     if (workflowRoute) {
       const workflowId = decodeURIComponent(workflowRoute[1] ?? "");
+      if (workflowRoute[2] === "runs" && method === "POST") {
+        return startManualRun(workflowId, request);
+      }
       if (workflowRoute[2] === "activation" && method === "PUT") {
         const body = parseBody(request);
         if (!isRecord(body) || !isRecord(body.workflow)) {
@@ -622,6 +686,9 @@ export function createWorkflowEngineHost(options: WorkflowEngineHostOptions): Wo
       }
       if (error instanceof InvalidExecutableWorkflowError) {
         return json(400, { error: error.message, diagnostics: error.diagnostics });
+      }
+      if (error instanceof InvalidWorkflowRunRequestError) {
+        return json(400, { error: error.message, path: error.path });
       }
       if (error instanceof WorkflowValueNotJsonSafeError) {
         return json(400, { error: error.message });
