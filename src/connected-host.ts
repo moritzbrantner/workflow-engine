@@ -82,6 +82,23 @@ export type ConnectedHostActivation = {
   triggers: ConnectedHostTriggerStatus[];
 };
 
+export type ConnectedHostVersionInput = {
+  workflowId: string;
+  /** The compiled workflow; the editor-side adapter compiles the document before sending it. */
+  workflow: ExecutableWorkflow;
+};
+
+/**
+ * `POST /v1/workflows/:workflowId/versions`: the registered version of a compiled workflow.
+ * `created` is false when a version with the same digest was already registered.
+ */
+export type ConnectedHostRegisteredVersion = {
+  workflowId: string;
+  workflowVersion: number;
+  workflowDigest: string;
+  created: boolean;
+};
+
 export type ConnectedHostWebhookResult = {
   runs: Array<{ runId: string; workflowId: string; triggerId: string }>;
 };
@@ -144,6 +161,11 @@ export type WorkflowEngineHostServer = {
 export type WorkflowEngineHost = {
   /** Registers the compiled workflow and its trigger deployment (Workflow Editor `activate`). */
   activate(input: ConnectedHostActivationInput): ConnectedHostActivation;
+  /**
+   * Registers the compiled workflow as a version without touching triggers or the activation, so
+   * a test run can pin it (`workflowVersion`) without making the design live.
+   */
+  registerVersion(input: ConnectedHostVersionInput): ConnectedHostRegisteredVersion;
   /** Trigger status of the last activation (Workflow Editor `inspect`). */
   inspect(workflowId: string): ConnectedHostActivation;
   /** Transport-free request handler behind the HTTP server. */
@@ -296,8 +318,9 @@ function parseBody(request: ConnectedHostRequest): unknown {
 
 /**
  * A runnable Workflow Engine host for Workflow Editor's connected-host interface (TECH-003). It
- * activates compiled workflows with their trigger deployment, reports trigger status, receives
- * webhooks and delivered events, starts manual runs with typed inputs, serves run results and
+ * activates compiled workflows with their trigger deployment, registers versions for test runs
+ * without touching triggers, reports trigger status, receives webhooks and delivered events,
+ * starts manual runs with typed inputs, serves run results and
  * retained artifact bytes, lists and answers pending human tasks (resuming the same run), reports
  * live run status, and runs an independent schedule ticker. The engine (and its injected
  * dispatcher) comes from the composition root.
@@ -417,6 +440,25 @@ export function createWorkflowEngineHost(options: WorkflowEngineHostOptions): Wo
       triggers: registered,
     });
     return inspect(input.workflowId);
+  };
+
+  /**
+   * Registers a version only: trigger registrations, their enabled state and pinned versions and
+   * the activation record stay as they are. The same digest returns the existing version.
+   */
+  const registerVersion = (input: ConnectedHostVersionInput): ConnectedHostRegisteredVersion => {
+    assertWorkflowId(input.workflowId);
+    const latest = engine.listWorkflowVersions(input.workflowId).at(-1)?.version ?? 0;
+    const definition = engine.registerWorkflow({
+      workflowId: input.workflowId,
+      workflow: input.workflow,
+    });
+    return {
+      workflowId: definition.workflowId,
+      workflowVersion: definition.version,
+      workflowDigest: definition.digest,
+      created: definition.version > latest,
+    };
   };
 
   const receiveWebhook = (
@@ -696,7 +738,9 @@ export function createWorkflowEngineHost(options: WorkflowEngineHostOptions): Wo
         : json(404, { error: `No enabled webhook trigger listens for ${method} ${webhookPath}.` });
     }
 
-    const workflowRoute = /^\/v1\/workflows\/([^/]+)\/(activation|triggers|runs)$/u.exec(path);
+    const workflowRoute = /^\/v1\/workflows\/([^/]+)\/(activation|versions|triggers|runs)$/u.exec(
+      path,
+    );
     if (workflowRoute) {
       const workflowId = decodeURIComponent(workflowRoute[1] ?? "");
       if (workflowRoute[2] === "runs" && method === "POST") {
@@ -718,6 +762,20 @@ export function createWorkflowEngineHost(options: WorkflowEngineHostOptions): Wo
             deployment: body.deployment,
           }),
         );
+      }
+      if (workflowRoute[2] === "versions" && method === "POST") {
+        const body = parseBody(request);
+        if (!isRecord(body) || !isRecord(body.workflow)) {
+          throw new ConnectedHostRequestError(
+            400,
+            "Expected a JSON body { workflow } with the compiled workflow.",
+          );
+        }
+        const registered = registerVersion({
+          workflowId,
+          workflow: body.workflow as ExecutableWorkflow,
+        });
+        return json(registered.created ? 201 : 200, registered);
       }
       if (workflowRoute[2] === "triggers" && method === "GET") {
         return json(200, inspect(workflowId));
@@ -834,6 +892,7 @@ export function createWorkflowEngineHost(options: WorkflowEngineHostOptions): Wo
 
   return {
     activate,
+    registerVersion,
     inspect,
     handle,
     ticker,
