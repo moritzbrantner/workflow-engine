@@ -50,6 +50,35 @@ const nodeStates: Record<string, WorkflowLiveNodeState> = {
   "node.suspended": "suspended",
 };
 
+/** The persisted fields of a run record a status can be read from. */
+export type WorkflowLiveRunRecord = {
+  id: string;
+  workflowId: string;
+  workflowVersion: number;
+  status: string;
+  events?: readonly unknown[];
+  waiting?: { nodeId: string; since: string };
+};
+
+/**
+ * The status of a run nobody is dispatching right now (queued, waiting or finished), in the
+ * live-status shape: its persisted lifecycle events replayed, and a waiting run's node shown as
+ * `suspended` since the wait began.
+ */
+export function liveRunStatusFromRecord(run: WorkflowLiveRunRecord): WorkflowLiveRunStatus {
+  const replay = new WorkflowLiveRuns();
+  replay.begin(run.id, run.workflowId, run.workflowVersion);
+  for (const event of run.events ?? []) {
+    replay.observe(run.id, event);
+  }
+  const status = replay.get(run.id) as WorkflowLiveRunStatus;
+  status.status = run.status;
+  if (run.waiting) {
+    status.nodes[run.waiting.nodeId] = { state: "suspended", updatedAt: run.waiting.since };
+  }
+  return status;
+}
+
 export class WorkflowLiveRuns {
   readonly #runs = new Map<string, WorkflowLiveRunStatus>();
   readonly #listeners = new Map<string, Set<WorkflowLiveRunListener>>();

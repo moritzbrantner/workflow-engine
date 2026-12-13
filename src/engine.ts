@@ -45,6 +45,7 @@ import {
 import type {
   CronWorkflowTrigger,
   EventWorkflowTrigger,
+  RespondToWorkflowTaskInput,
   StartWorkflowRunInput,
   SubmittedWorkflowRun,
   WebhookWorkflowTrigger,
@@ -125,10 +126,12 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
     run: WorkflowRunRecord;
   };
 
+  type DispatchResume = { taskId: string; checkpoint: unknown; response: unknown };
+
   const dispatchRun = async (
     definition: WorkflowDefinition,
     runId: string,
-    resume?: { taskId: string; checkpoint: unknown; response: unknown },
+    resume?: DispatchResume,
   ): Promise<DispatchAttempt> => {
     const claimed = store.claimRunForDispatch(
       runId,
@@ -142,7 +145,15 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
       }
       return { dispatched: false, run: current };
     }
+    return dispatchClaimedRun(definition, claimed, resume);
+  };
 
+  /** Dispatches a run this engine has just claimed; it is live before the first await. */
+  const dispatchClaimedRun = async (
+    definition: WorkflowDefinition,
+    claimed: WorkflowRunRecord,
+    resume?: DispatchResume,
+  ): Promise<DispatchAttempt> => {
     let run = claimed;
     activeRunIds.add(run.id);
     liveRuns.begin(run.id, run.workflowId, run.workflowVersion);
@@ -392,6 +403,49 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
     // dispatchRun claims the run synchronously before its first await.
     const completion = dispatchRun(queued.definition, queued.run.id).then((attempt) => attempt.run);
     return { run: store.getRun(queued.run.id) ?? queued.run, completion };
+  };
+
+  const submitTaskResponse = ({
+    runId,
+    taskId,
+    response,
+  }: RespondToWorkflowTaskInput): SubmittedWorkflowRun => {
+    const run = store.getRun(runId);
+    if (!run || run.status !== "waiting" || run.waiting?.taskId !== taskId) {
+      throw new WorkflowTaskNotPendingError(runId, taskId);
+    }
+    const definition = resolveDefinition(run.workflowId, run.workflowVersion);
+    const problems = validateTaskResponse(run.waiting.humanTask, response);
+    if (
+      problems.length === 0 &&
+      run.waiting.humanTask !== undefined &&
+      options.validateHumanTaskResponse
+    ) {
+      problems.push(
+        ...options.validateHumanTaskResponse(
+          clone(run.waiting.humanTask),
+          clone(response),
+          definition.workflow.typeDeclarations === undefined
+            ? {}
+            : { typeDeclarations: definition.workflow.typeDeclarations },
+        ),
+      );
+    }
+    if (problems.length > 0) {
+      throw new WorkflowTaskResponseInvalidError(taskId, problems);
+    }
+    const resume = { taskId, checkpoint: run.waiting.checkpoint, response };
+    const claimed = store.claimRunForDispatch(runId, now().toISOString(), {
+      resumeTaskId: taskId,
+    });
+    if (!claimed) {
+      // Another response or engine instance claimed the task first.
+      throw new WorkflowTaskNotPendingError(runId, taskId);
+    }
+    const completion = dispatchClaimedRun(definition, claimed, resume).then(
+      (attempt) => attempt.run,
+    );
+    return { run: clone(claimed), completion };
   };
 
   const recoverRuns = async (): Promise<WorkflowRecoveryResult> => {
@@ -644,41 +698,9 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
         )
         .sort((left, right) => left.since.localeCompare(right.since));
     },
-    async respondToTask({ runId, taskId, response }) {
-      const run = store.getRun(runId);
-      if (!run || run.status !== "waiting" || run.waiting?.taskId !== taskId) {
-        throw new WorkflowTaskNotPendingError(runId, taskId);
-      }
-      const definition = resolveDefinition(run.workflowId, run.workflowVersion);
-      const problems = validateTaskResponse(run.waiting.humanTask, response);
-      if (
-        problems.length === 0 &&
-        run.waiting.humanTask !== undefined &&
-        options.validateHumanTaskResponse
-      ) {
-        problems.push(
-          ...options.validateHumanTaskResponse(
-            clone(run.waiting.humanTask),
-            clone(response),
-            definition.workflow.typeDeclarations === undefined
-              ? {}
-              : { typeDeclarations: definition.workflow.typeDeclarations },
-          ),
-        );
-      }
-      if (problems.length > 0) {
-        throw new WorkflowTaskResponseInvalidError(taskId, problems);
-      }
-      const attempt = await dispatchRun(definition, runId, {
-        taskId,
-        checkpoint: run.waiting.checkpoint,
-        response,
-      });
-      if (!attempt.dispatched) {
-        // Another response or engine instance claimed the task first.
-        throw new WorkflowTaskNotPendingError(runId, taskId);
-      }
-      return attempt.run;
+    submitTaskResponse,
+    async respondToTask(input) {
+      return submitTaskResponse(input).completion;
     },
     getLiveRun(runId) {
       return liveRuns.get(runId);

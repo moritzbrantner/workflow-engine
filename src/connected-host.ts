@@ -3,7 +3,12 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 
 import { sha256Hex } from "./artifacts.js";
-import { InvalidWorkflowRunRequestError } from "./engine-errors.js";
+import {
+  InvalidWorkflowRunRequestError,
+  WorkflowTaskNotPendingError,
+  WorkflowTaskResponseInvalidError,
+} from "./engine-errors.js";
+import { liveRunStatusFromRecord, type WorkflowLiveRunStatus } from "./live-runs.js";
 import {
   createWorkflowScheduleTicker,
   type WorkflowScheduleTicker,
@@ -79,6 +84,22 @@ export type ConnectedHostActivation = {
 
 export type ConnectedHostWebhookResult = {
   runs: Array<{ runId: string; workflowId: string; triggerId: string }>;
+};
+
+/**
+ * `GET /v1/runs/:runId/live`: Workflow Editor's `WorkflowEngineLiveRunStatus`. `live` is true
+ * while this host dispatches the run (node progress as observed so far); otherwise the status is
+ * read from the persisted record, and a waiting run shows its task's node as `suspended`.
+ */
+export type ConnectedHostLiveRunStatus = WorkflowLiveRunStatus & { live: boolean };
+
+/** `POST /v1/runs/:runId/tasks/:taskId/response`: the same run, claimed and resuming. */
+export type ConnectedHostTaskResponseResult = {
+  runId: string;
+  taskId: string;
+  workflowId: string;
+  workflowVersion: number;
+  status: WorkflowRunRecord["status"];
 };
 
 /** Runs an event delivery started; empty when no trigger matched or all saw it already. */
@@ -277,7 +298,8 @@ function parseBody(request: ConnectedHostRequest): unknown {
  * A runnable Workflow Engine host for Workflow Editor's connected-host interface (TECH-003). It
  * activates compiled workflows with their trigger deployment, reports trigger status, receives
  * webhooks and delivered events, starts manual runs with typed inputs, serves run results and
- * retained artifact bytes, and runs an independent schedule ticker. The engine (and its injected
+ * retained artifact bytes, lists and answers pending human tasks (resuming the same run), reports
+ * live run status, and runs an independent schedule ticker. The engine (and its injected
  * dispatcher) comes from the composition root.
  */
 export function createWorkflowEngineHost(options: WorkflowEngineHostOptions): WorkflowEngineHost {
@@ -539,6 +561,53 @@ export function createWorkflowEngineHost(options: WorkflowEngineHostOptions): Wo
     });
   };
 
+  /** Pending tasks, oldest first, optionally narrowed to one workflow and/or one run. */
+  const listTasks = (query: URLSearchParams) => {
+    const workflowId = query.get("workflowId") ?? undefined;
+    const runId = query.get("runId") ?? undefined;
+    if (workflowId !== undefined) assertWorkflowId(workflowId);
+    const tasks = engine
+      .listPendingTasks()
+      .filter(
+        (task) =>
+          (workflowId === undefined || task.workflowId === workflowId) &&
+          (runId === undefined || task.runId === runId),
+      );
+    return json(200, { tasks });
+  };
+
+  /**
+   * Answers a pending task with the request body as the response (`{ decision, comment? }` or
+   * `{ value, comment? }`). The engine validates it and claims the task exactly once; the same
+   * run then resumes from its checkpoint, and the reply does not wait for that dispatch.
+   */
+  const respondToTask = (runId: string, taskId: string, request: ConnectedHostRequest) => {
+    const run = engine.getRun(runId);
+    if (!run) return json(404, { error: "Run not found." });
+    const response = parseBody(request);
+    const { run: claimed, completion } = engine.submitTaskResponse({ runId, taskId, response });
+    void completion.catch(onError);
+    const result: ConnectedHostTaskResponseResult = {
+      runId: claimed.id,
+      taskId,
+      workflowId: claimed.workflowId,
+      workflowVersion: claimed.workflowVersion,
+      status: claimed.status,
+    };
+    return json(202, result);
+  };
+
+  const liveRun = (runId: string) => {
+    const live = engine.getLiveRun(runId);
+    if (live) return json(200, { ...live, live: true } satisfies ConnectedHostLiveRunStatus);
+    const run = engine.getRun(runId);
+    if (!run) return json(404, { error: "Run not found." });
+    return json(200, {
+      ...liveRunStatusFromRecord(run),
+      live: false,
+    } satisfies ConnectedHostLiveRunStatus);
+  };
+
   const json = (status: number, value: unknown, extra: Record<string, string> = {}) => ({
     status,
     headers: {
@@ -656,6 +725,26 @@ export function createWorkflowEngineHost(options: WorkflowEngineHostOptions): Wo
       return json(405, { error: `${method} is not allowed on ${path}.` });
     }
 
+    if (path === "/v1/tasks") {
+      return method === "GET"
+        ? listTasks(url.searchParams)
+        : json(405, { error: `${method} is not allowed on ${path}.` });
+    }
+    const taskResponseRoute = /^\/v1\/runs\/([^/]+)\/tasks\/([^/]+)\/response$/u.exec(path);
+    if (taskResponseRoute) {
+      return method === "POST"
+        ? respondToTask(
+            decodeURIComponent(taskResponseRoute[1] ?? ""),
+            decodeURIComponent(taskResponseRoute[2] ?? ""),
+            request,
+          )
+        : json(405, { error: `${method} is not allowed on ${path}.` });
+    }
+    const liveRoute = /^\/v1\/runs\/([^/]+)\/live$/u.exec(path);
+    if (liveRoute && method === "GET") {
+      return liveRun(decodeURIComponent(liveRoute[1] ?? ""));
+    }
+
     const runRoute = /^\/v1\/runs\/([^/]+)(\/results)?$/u.exec(path);
     if (runRoute && method === "GET") {
       const runId = decodeURIComponent(runRoute[1] ?? "");
@@ -692,6 +781,13 @@ export function createWorkflowEngineHost(options: WorkflowEngineHostOptions): Wo
       }
       if (error instanceof WorkflowValueNotJsonSafeError) {
         return json(400, { error: error.message });
+      }
+      if (error instanceof WorkflowTaskNotPendingError) {
+        // Already answered, answered concurrently, or not this run's current task.
+        return json(409, { error: error.message, code: error.code });
+      }
+      if (error instanceof WorkflowTaskResponseInvalidError) {
+        return json(400, { error: error.message, code: error.code, problems: error.problems });
       }
       onError(error);
       return json(500, { error: error instanceof Error ? error.message : String(error) });

@@ -430,6 +430,12 @@ export type WorkflowEngine = {
    * responses and WorkflowTaskResponseInvalidError for a payload that fails validation.
    */
   respondToTask(input: RespondToWorkflowTaskInput): Promise<WorkflowRunRecord>;
+  /**
+   * Like `respondToTask`, but returns as soon as the task is claimed and the continuation of the
+   * same run has begun: `run` is the claimed `running` record. Throws the same errors
+   * synchronously, so a host can reject a stale, duplicate or invalid response before replying.
+   */
+  submitTaskResponse(input: RespondToWorkflowTaskInput): SubmittedWorkflowRun;
   /** Live node progress of a run this engine is dispatching right now; ephemeral. */
   getLiveRun(runId: string): WorkflowLiveRunStatus | undefined;
   /**
