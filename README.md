@@ -151,6 +151,7 @@ Every route except `GET /v1/health` and the CORS preflight needs `Authorization:
 | `GET /v1/workflows/:workflowId/triggers`   | The same shape for the last activation; `triggers` is `[]` before any activation                                                                                                                                                                                  |
 | `<METHOD> /v1/webhooks/<trigger path>`     | `202 { runs: [{ runId, workflowId, triggerId }] }` without waiting for the runs to finish; `404` when no enabled trigger matches                                                                                                                                  |
 | `POST /v1/events`                          | JSON body `{ source, event, occurrenceId, subject?, payload? }` from a host adapter. `202 { runs: [{ runId, workflowId, triggerId }] }` without waiting; `runs` is `[]` when nothing matched or the occurrence was already delivered; `400` for a malformed event |
+| `POST /v1/workflows/:workflowId/runs`      | JSON body `{ input?, mode?, maxWorkers?, workflowVersion? }`. Starts one run with these inputs and answers `202 { runId, workflowId, workflowVersion, mode }` without waiting; see [Manual runs with inputs](#manual-runs-with-inputs)                            |
 | `GET /v1/runs/:runId`                      | The run record                                                                                                                                                                                                                                                    |
 | `GET /v1/runs/:runId/results`              | Named outputs and artifact references in the editor's run-snapshot shape; see [Run results and artifacts](#run-results-and-artifacts)                                                                                                                             |
 | `GET /v1/artifacts`                        | `{ artifacts: [reference, ...] }`: every retained artifact, oldest first, for the editor's `artifactAccess.available`                                                                                                                                             |
@@ -167,6 +168,33 @@ Activation behaves like this:
 - Each deployment entry's frozen `input` is registered with its trigger, so every run the trigger starts receives it (see [Trigger input values](#trigger-input-values)). Re-activating with changed values affects only later occurrences.
 - Trigger status reflects activations since the host started. After a restart, activate again; triggers in a file store keep firing meanwhile.
 - Webhook paths are global, so two workflows on the same path both fire. Webhook headers reach run input without credential headers.
+
+## Manual runs with inputs
+
+`POST /v1/workflows/:workflowId/runs` starts one run of a registered workflow with the caller's input values. It serves Workflow Editor's Inputs panel "Run with these inputs" and its real and isolated Test runs. The body is optional JSON:
+
+| Field             | Meaning                                                                                                                                                                                          |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `input`           | JSON object of typed input values, as the run's `input`. Artifact references may appear at any depth                                                                                             |
+| `mode`            | `real` or `simulated`. A `simulated` run is labelled simulated from the start: the record has `simulated: true` and its results report `evidence: "simulated"`. Without `mode` the run is `real` |
+| `maxWorkers`      | Positive whole number of simultaneous node executions for this run (Workflow Runner TECH-012)                                                                                                    |
+| `workflowVersion` | Pins a registered version. Otherwise the run uses the version of the last activation since the host started, or else the latest registered version                                               |
+
+The answer is `202 { runId, workflowId, workflowVersion, mode }` once the run is persisted and its dispatch has begun. Follow it with `GET /v1/runs/:runId/results`. The host answers `404` for an unregistered workflow or version, and `400` for a malformed body, an invalid option, or an artifact reference it cannot resolve (with the input `path`).
+
+A manual run never registers or activates a workflow and never fires or changes a trigger. It has no `triggerId`, so trigger `runCount` and `lastRunId` are unchanged, and no trigger's frozen input profile is laid over the posted input.
+
+**Artifact inputs.** Any input value shaped like a retained artifact reference (`{ kind: "artifact", artifactId, provenance, ... }`, the editor's `WorkflowExecutionArtifact`) reaches the dispatcher as the exact retained bytes, a `Uint8Array`. A real Workflow Runner behind `host-main` therefore receives the file itself. The engine resolves the references:
+
+- When the run is queued, it refuses an unknown artifact, or one whose `sha256` or `byteLength` differs from the retained artifact, so no run is created.
+- On every dispatch attempt (also after recovery), it reads the bytes again from the artifact store and checks their SHA-256. If they disappeared or changed meanwhile, the run fails with `failureKind: "dispatch"` and code `INVALID_WORKFLOW_RUN_REQUEST` without calling the dispatcher.
+- The run record keeps the JSON-safe references, never the bytes.
+
+The same resolution applies to every run the engine dispatches, so a trigger's frozen input profile can also carry artifact references.
+
+**Mode and workers reach the dispatcher.** The run record keeps `mode` and `maxWorkers`, and every dispatch attempt passes them as `WorkflowRunDispatchRequest.mode` and `.maxWorkers`. Workflow Runner already honours `maxWorkers`. Running mocked operations for `mode: "simulated"` is the dispatcher's job; the engine only labels the run.
+
+In code, `engine.submitRun(input)` does the same: it validates and persists the queued run, begins dispatching it and returns `{ run, completion }` at once. `engine.startRun(input)` accepts the same `mode` and `maxWorkers` and awaits the dispatch.
 
 ## Run results and artifacts
 

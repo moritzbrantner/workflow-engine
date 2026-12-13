@@ -4,12 +4,14 @@ import { isDeepStrictEqual } from "node:util";
 import {
   createInMemoryWorkflowArtifactStore,
   isWorkflowArtifactId,
+  resolveArtifactInputs,
   retainRunArtifacts,
   workflowRunResults,
 } from "./artifacts.js";
 import { matchesCron } from "./cron.js";
 import { digestExecutableWorkflow } from "./digest.js";
 import {
+  InvalidWorkflowRunRequestError,
   WorkflowDispatchError,
   WorkflowTaskNotPendingError,
   WorkflowTaskResponseInvalidError,
@@ -44,6 +46,7 @@ import type {
   CronWorkflowTrigger,
   EventWorkflowTrigger,
   StartWorkflowRunInput,
+  SubmittedWorkflowRun,
   WebhookWorkflowTrigger,
   WorkflowDefinition,
   WorkflowEngine,
@@ -86,6 +89,9 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
         message: error.message,
         deliveryState: error.deliveryState,
       };
+    }
+    if (error instanceof InvalidWorkflowRunRequestError) {
+      return { code: error.code, name: error.name, message: error.message, path: error.path };
     }
     if (error instanceof WorkflowValueNotJsonSafeError) {
       return { code: error.code, name: error.name, message: error.message, path: error.path };
@@ -147,9 +153,12 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
         {
           runId,
           workflow: clone(definition.workflow),
-          input: clone(run.input),
+          // Bytes are read from the artifact store for each attempt; the record keeps references.
+          input: resolveArtifactInputs(artifacts, clone(run.input)),
           context: clone(run.context),
           idempotencyKey: run.idempotencyKey,
+          ...(run.mode ? { mode: run.mode } : {}),
+          ...(run.maxWorkers === undefined ? {} : { maxWorkers: run.maxWorkers }),
           ...(resume
             ? { resume: { checkpoint: clone(resume.checkpoint), response: clone(resume.response) } }
             : {}),
@@ -218,13 +227,25 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
     } catch (error) {
       const retryable =
         error instanceof WorkflowDispatchError && error.deliveryState === "not-dispatched";
-      run = {
-        ...claimed,
-        status: "interrupted",
-        error: storedError(error),
-        failureKind: "dispatch",
-        recoveryDisposition: retryable ? "retryable" : "manual",
-      };
+      if (error instanceof InvalidWorkflowRunRequestError) {
+        // An input artifact vanished or changed since the run was queued; the dispatcher was
+        // never called, and retrying cannot bring the bytes back.
+        run = {
+          ...claimed,
+          status: "failed",
+          error: storedError(error),
+          failureKind: "dispatch",
+          finishedAt: now().toISOString(),
+        };
+      } else {
+        run = {
+          ...claimed,
+          status: "interrupted",
+          error: storedError(error),
+          failureKind: "dispatch",
+          recoveryDisposition: retryable ? "retryable" : "manual",
+        };
+      }
     }
 
     try {
@@ -248,6 +269,8 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
     existing.workflowVersion === definition.version &&
     existing.workflowDigest === definition.digest &&
     existing.triggerId === input.triggerId &&
+    existing.mode === input.mode &&
+    existing.maxWorkers === input.maxWorkers &&
     isDeepStrictEqual(existing.input, runInput) &&
     isDeepStrictEqual(existing.context, context);
 
@@ -284,14 +307,33 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
       dispatchAttempts: 0,
       input: clone(input.input ?? {}),
       context: clone(input.context ?? {}),
+      ...(input.mode ? { mode: input.mode } : {}),
+      ...(input.mode === "simulated" ? { simulated: true } : {}),
+      ...(input.maxWorkers === undefined ? {} : { maxWorkers: input.maxWorkers }),
       createdAt: now().toISOString(),
     };
   };
 
-  const startRun = async (input: StartWorkflowRunInput): Promise<WorkflowRunRecord> => {
+  const assertRunOptions = (input: StartWorkflowRunInput) => {
+    if (input.mode !== undefined && input.mode !== "real" && input.mode !== "simulated") {
+      throw new InvalidWorkflowRunRequestError("mode", 'must be "real" or "simulated".');
+    }
+    if (
+      input.maxWorkers !== undefined &&
+      !(Number.isSafeInteger(input.maxWorkers) && input.maxWorkers > 0)
+    ) {
+      throw new InvalidWorkflowRunRequestError("maxWorkers", "must be a positive whole number.");
+    }
+  };
+
+  type QueuedRun = { definition: WorkflowDefinition; run: WorkflowRunRecord; existing: boolean };
+
+  /** Validates and persists one queued run, or finds the run its idempotency key already names. */
+  const queueRun = (input: StartWorkflowRunInput): QueuedRun => {
     const definition = resolveDefinition(input.workflowId, input.workflowVersion);
     assertJsonSafe(input.input ?? {}, "input");
     assertJsonSafe(input.context ?? {}, "context");
+    assertRunOptions(input);
     const runInput = clone(input.input ?? {});
     const context = clone(input.context ?? {});
 
@@ -304,10 +346,12 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
         context,
       );
       if (existing) {
-        return existing;
+        return { definition, run: existing, existing: true };
       }
     }
 
+    // Refuse unknown or stale artifact references before a new run exists.
+    resolveArtifactInputs(artifacts, runInput);
     const run = createQueuedRun(definition, {
       ...input,
       input: runInput,
@@ -326,13 +370,28 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
           context,
         );
         if (existing) {
-          return existing;
+          return { definition, run: existing, existing: true };
         }
       }
       throw error;
     }
 
-    return (await dispatchRun(definition, run.id)).run;
+    return { definition, run, existing: false };
+  };
+
+  const startRun = async (input: StartWorkflowRunInput): Promise<WorkflowRunRecord> => {
+    const queued = queueRun(input);
+    return queued.existing ? queued.run : (await dispatchRun(queued.definition, queued.run.id)).run;
+  };
+
+  const submitRun = (input: StartWorkflowRunInput): SubmittedWorkflowRun => {
+    const queued = queueRun(input);
+    if (queued.existing) {
+      return { run: queued.run, completion: Promise.resolve(clone(queued.run)) };
+    }
+    // dispatchRun claims the run synchronously before its first await.
+    const completion = dispatchRun(queued.definition, queued.run.id).then((attempt) => attempt.run);
+    return { run: store.getRun(queued.run.id) ?? queued.run, completion };
   };
 
   const recoverRuns = async (): Promise<WorkflowRecoveryResult> => {
@@ -435,6 +494,7 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
     },
 
     startRun,
+    submitRun,
     recoverRuns,
 
     async handleWebhook(request) {

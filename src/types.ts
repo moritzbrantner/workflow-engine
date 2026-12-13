@@ -56,14 +56,31 @@ export type ExecutableWorkflow = {
   workflows?: Record<string, Record<string, unknown>>;
 };
 
+/**
+ * How a run executes (Workflow Editor Decision Atlas 5.17): `real` work, or a `simulated` isolated
+ * test run whose dispatcher runs mocked operations.
+ */
+export type WorkflowRunMode = "real" | "simulated";
+
 export type WorkflowRunDispatchRequest = {
   runId: string;
   workflow: ExecutableWorkflow;
+  /**
+   * The run's input. Artifact references (`{ kind: "artifact", artifactId, ... }`) arrive as the
+   * exact retained bytes (`Uint8Array`); the run record keeps the references.
+   */
   input?: Record<string, unknown>;
   context?: Record<string, unknown>;
   idempotencyKey: string;
   /** Continues the same run from its persisted checkpoint with the host's verified response. */
   resume?: { checkpoint: unknown; response: unknown };
+  /**
+   * Present when the run was started with an explicit mode. A dispatcher asked for `simulated`
+   * runs mocked operations; the engine labels the run simulated either way.
+   */
+  mode?: WorkflowRunMode;
+  /** Simultaneous node executions for this run (Workflow Runner TECH-012). */
+  maxWorkers?: number;
 };
 
 /**
@@ -221,8 +238,15 @@ export type WorkflowRunRecord = {
   waiting?: WorkflowRunWait;
   /** References to binary outputs retained in the artifact store; the bytes never live here. */
   artifacts?: WorkflowArtifactReference[];
-  /** True when a dispatch of this run reported mocked operations (`simulated` results). */
+  /**
+   * True when the run was started in `simulated` mode or a dispatch of it reported mocked
+   * operations (`simulated` results).
+   */
   simulated?: boolean;
+  /** The mode the run was explicitly started with; re-sent on every dispatch attempt. */
+  mode?: WorkflowRunMode;
+  /** Per-run worker limit the run was started with; re-sent on every dispatch attempt. */
+  maxWorkers?: number;
   createdAt: string;
   startedAt?: string;
   finishedAt?: string;
@@ -329,9 +353,20 @@ export type StartWorkflowRunInput = {
   workflowId: string;
   workflowVersion?: number;
   triggerId?: string;
+  /** JSON-safe input; artifact references must name retained artifacts. */
   input?: Record<string, unknown>;
   context?: Record<string, unknown>;
   idempotencyKey?: string;
+  /** `simulated` labels the run and its results simulated and is passed to the dispatcher. */
+  mode?: WorkflowRunMode;
+  /** Positive whole number of simultaneous node executions, passed to the dispatcher. */
+  maxWorkers?: number;
+};
+
+/** A run that is persisted and dispatching; `completion` settles when the dispatch finishes. */
+export type SubmittedWorkflowRun = {
+  run: WorkflowRunRecord;
+  completion: Promise<WorkflowRunRecord>;
 };
 
 export type WorkflowRecoveryResult = {
@@ -372,6 +407,11 @@ export type WorkflowEngine = {
   registerTrigger(input: WorkflowTriggerInput): WorkflowTrigger;
   fireTrigger(triggerId: string, input?: Record<string, unknown>): Promise<WorkflowRunRecord>;
   startRun(input: StartWorkflowRunInput): Promise<WorkflowRunRecord>;
+  /**
+   * Like `startRun`, but returns as soon as the queued run is persisted and its dispatch has
+   * begun. Throws synchronously for an unknown workflow version or an invalid request.
+   */
+  submitRun(input: StartWorkflowRunInput): SubmittedWorkflowRun;
   recoverRuns(): Promise<WorkflowRecoveryResult>;
   handleWebhook(request: WebhookRequest): Promise<WorkflowRunRecord[]>;
   /**

@@ -28,3 +28,19 @@ export class WorkflowTaskResponseInvalidError extends Error {
     this.problems = [...problems];
   }
 }
+
+/**
+ * A run request the engine refuses before dispatching it: an invalid run option, or an artifact
+ * reference in the input whose retained bytes are unknown or no longer match it.
+ */
+export class InvalidWorkflowRunRequestError extends Error {
+  readonly code = "INVALID_WORKFLOW_RUN_REQUEST" as const;
+  /** Where in the request the problem is, for example `maxWorkers` or `input.image`. */
+  readonly path: string;
+
+  constructor(path: string, message: string) {
+    super(`${path}: ${message}`);
+    this.name = "InvalidWorkflowRunRequestError";
+    this.path = path;
+  }
+}
