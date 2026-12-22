@@ -636,9 +636,16 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
       // Claim and start every matching occurrence before awaiting any dispatch (TECH-002): a long
       // run of one trigger never delays another trigger's occurrence of the same minute.
       const started: Promise<DispatchAttempt>[] = [];
+      let invalidSchedule: { error: unknown } | undefined;
       try {
         for (const trigger of triggers) {
-          if (!matchesCron(trigger.cron, tickDate)) {
+          try {
+            if (!matchesCron(trigger.cron, tickDate)) {
+              continue;
+            }
+          } catch (error) {
+            // A stored schedule may be invalid; report it once every other trigger has started.
+            invalidSchedule ??= { error };
             continue;
           }
 
@@ -662,6 +669,9 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
           }
 
           started.push(dispatchRun(definition, queuedRun.id));
+        }
+        if (invalidSchedule) {
+          throw invalidSchedule.error;
         }
       } catch (error) {
         await Promise.allSettled(started);

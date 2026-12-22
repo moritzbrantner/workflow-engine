@@ -430,7 +430,12 @@ export function createWorkflowEngineHost(options: WorkflowEngineHostOptions): Wo
         trigger.enabled &&
         !current.has(trigger.id)
       ) {
-        engine.registerTrigger({ ...trigger, enabled: false });
+        try {
+          engine.registerTrigger({ ...trigger, enabled: false });
+        } catch (error) {
+          // An invalid stored schedule never fires, so it must not block this activation.
+          onError(error);
+        }
       }
     }
 
