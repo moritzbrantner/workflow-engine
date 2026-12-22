@@ -8,6 +8,7 @@ import {
   createFileWorkflowEngineStore,
   createInMemoryWorkflowEngineStore,
   createWorkflowEngine,
+  WorkflowDispatchError,
   WorkflowTaskNotPendingError,
   WorkflowTaskResponseInvalidError,
   type ExecutableWorkflow,
@@ -223,4 +224,36 @@ test("a suspension without a waiting task is parked for manual recovery", async 
   assert.equal(run.status, "interrupted");
   assert.equal(run.recoveryDisposition, "manual");
   assert.deepEqual(engine.listPendingTasks(), []);
+});
+
+test("a response that is not delivered leaves the task answerable without repeating the run", async () => {
+  const host = runnerShapedHost();
+  let offline = false;
+  const engine = createWorkflowEngine({
+    dispatcher: {
+      async dispatch(request) {
+        if (offline) throw new WorkflowDispatchError("runner offline", "not-dispatched");
+        return host.dispatcher.dispatch(request);
+      },
+    },
+  });
+  engine.registerWorkflow({ workflowId: "expense", workflow: fixture });
+  const waiting = await engine.startRun({ workflowId: "expense" });
+  const answer = { runId: waiting.id, taskId: "review", response: { decision: "approved" } };
+
+  offline = true;
+  const undelivered = await engine.respondToTask(answer);
+  offline = false;
+  assert.deepEqual((await engine.recoverRuns()).recovered, []);
+  assert.deepEqual(host.sideEffects, [`expense:${waiting.id}`], "completed nodes never repeat");
+
+  assert.equal(undelivered.status, "waiting");
+  assert.deepEqual(undelivered.waiting, waiting.waiting);
+  assert.equal((undelivered.error as { message?: string }).message, "runner offline");
+  assert.equal(engine.listPendingTasks().length, 1);
+
+  const done = await engine.respondToTask(answer);
+  assert.equal(done.status, "succeeded");
+  assert.equal(done.error, undefined);
+  assert.deepEqual(host.sideEffects, [`expense:${waiting.id}`, `pay:${waiting.id}`]);
 });

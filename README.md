@@ -321,6 +321,7 @@ The runner is not kept active while the run waits.
 - **Resuming:** the engine then atomically claims the task and dispatches `{ resume: { checkpoint, response } }` for the **same run** (same run ID, workflow version, digest and idempotency key).
 - **Stale responses:** duplicate or concurrent responses throw `WorkflowTaskNotPendingError` and never dispatch a second continuation.
 - **Invalid responses:** these throw `WorkflowTaskResponseInvalidError` and leave the task waiting.
+- **Undelivered responses:** when the dispatcher reports the continuation as `not-dispatched`, the run returns to `waiting` with its checkpoint and the dispatch `error`, and the task can be answered again. Completed nodes never run twice.
 - **Recovery:** waiting runs are never recovered or redispatched automatically.
 - **Without waiting:** `engine.submitTaskResponse(input)` validates and claims the same way, but throws synchronously and returns `{ run, completion }` as soon as the continuation has begun.
 

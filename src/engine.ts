@@ -126,18 +126,14 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
     run: WorkflowRunRecord;
   };
 
-  type DispatchResume = { taskId: string; checkpoint: unknown; response: unknown };
+  /** `waitingRun` is the run as it waited, before the response claimed it. */
+  type DispatchResume = { checkpoint: unknown; response: unknown; waitingRun: WorkflowRunRecord };
 
   const dispatchRun = async (
     definition: WorkflowDefinition,
     runId: string,
-    resume?: DispatchResume,
   ): Promise<DispatchAttempt> => {
-    const claimed = store.claimRunForDispatch(
-      runId,
-      now().toISOString(),
-      resume ? { resumeTaskId: resume.taskId } : undefined,
-    );
+    const claimed = store.claimRunForDispatch(runId, now().toISOString());
     if (!claimed) {
       const current = store.getRun(runId);
       if (!current) {
@@ -145,7 +141,7 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
       }
       return { dispatched: false, run: current };
     }
-    return dispatchClaimedRun(definition, claimed, resume);
+    return dispatchClaimedRun(definition, claimed);
   };
 
   /** Dispatches a run this engine has just claimed; it is live before the first await. */
@@ -247,6 +243,18 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
           error: storedError(error),
           failureKind: "dispatch",
           finishedAt: now().toISOString(),
+        };
+      } else if (resume && retryable) {
+        // The response never reached the dispatcher. The claim dropped the checkpoint, so a retry
+        // from this record would start the whole run again; the task waits for an answer instead.
+        const { waiting, events } = resume.waitingRun;
+        run = {
+          ...claimed,
+          status: "waiting",
+          ...(waiting ? { waiting } : {}),
+          ...(events ? { events } : {}),
+          error: storedError(error),
+          failureKind: "dispatch",
         };
       } else {
         run = {
@@ -434,7 +442,7 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
     if (problems.length > 0) {
       throw new WorkflowTaskResponseInvalidError(taskId, problems);
     }
-    const resume = { taskId, checkpoint: run.waiting.checkpoint, response };
+    const resume = { checkpoint: run.waiting.checkpoint, response, waitingRun: run };
     const claimed = store.claimRunForDispatch(runId, now().toISOString(), {
       resumeTaskId: taskId,
     });
