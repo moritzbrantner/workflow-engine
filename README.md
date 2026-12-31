@@ -292,6 +292,8 @@ A connected host reads the current progress with these calls:
 - `engine.getLiveRun(runId)` returns the run's identity (run, workflow and version), `status: "running"`, and one entry per node with its current state, attempt and update time.
 - `engine.observeRun(runId, listener)` calls the listener on every change, and once more with the persisted terminal status. Listener errors never affect the run.
 
+A run that resumes after a wait starts its live status with the node states it had recorded before the wait.
+
 Live status is ephemeral and bounded:
 
 - It is held in memory only, with one entry per node.
@@ -319,6 +321,7 @@ The runner is not kept active while the run waits.
   - structurally: approval needs `{ decision: "approved" | "rejected" }`, input needs `{ value }`, plus an optional text `comment` and a JSON payload;
   - with the optional `validateHumanTaskResponse` engine option, for example workflow-editor's `validateWorkflowEditorHumanTaskResponse` with the workflow's `typeDeclarations`.
 - **Resuming:** the engine then atomically claims the task and dispatches `{ resume: { checkpoint, response } }` for the **same run** (same run ID, workflow version, digest and idempotency key).
+- **Events across a wait:** a resumed dispatch reports only the events since the resumption. The engine appends them to the events recorded before the wait, so the record holds the run's whole history in order, for example `run.started … node.suspended, run.suspended, run.resumed, node.started … run.succeeded`. Results, live status and artifact provenance (`attempt`, `producedAt`) are read from that whole list. The kept `run.suspended` events still carry their checkpoint.
 - **Stale responses:** duplicate or concurrent responses throw `WorkflowTaskNotPendingError` and never dispatch a second continuation.
 - **Invalid responses:** these throw `WorkflowTaskResponseInvalidError` and leave the task waiting.
 - **Undelivered responses:** when the dispatcher reports the continuation as `not-dispatched`, the run returns to `waiting` with its checkpoint and the dispatch `error`, and the task can be answered again. Completed nodes never run twice.

@@ -119,7 +119,11 @@ export function prepareWorkflowRunForDispatch(
   next.startedAt ??= startedAt;
   delete next.output;
   delete next.error;
-  delete next.events;
+  if (options.resumeTaskId === undefined) {
+    // A first dispatch or a retry runs the whole workflow again. A resumed run continues: the
+    // events recorded before its wait stay, and the continuation's events are appended to them.
+    delete next.events;
+  }
   delete next.failureKind;
   delete next.recoveryDisposition;
   delete next.finishedAt;

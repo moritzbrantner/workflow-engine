@@ -67,10 +67,7 @@ export type WorkflowLiveRunRecord = {
  */
 export function liveRunStatusFromRecord(run: WorkflowLiveRunRecord): WorkflowLiveRunStatus {
   const replay = new WorkflowLiveRuns();
-  replay.begin(run.id, run.workflowId, run.workflowVersion);
-  for (const event of run.events ?? []) {
-    replay.observe(run.id, event);
-  }
+  replay.begin(run.id, run.workflowId, run.workflowVersion, run.events);
   const status = replay.get(run.id) as WorkflowLiveRunStatus;
   status.status = run.status;
   if (run.waiting) {
@@ -79,36 +76,57 @@ export function liveRunStatusFromRecord(run: WorkflowLiveRunRecord): WorkflowLiv
   return status;
 }
 
+/** Counts one observation and records the node state it reports; false for a non-event. */
+function applyEvent(run: WorkflowLiveRunStatus, event: unknown): boolean {
+  if (typeof event !== "object" || event === null) {
+    return false;
+  }
+  const { type, nodeId, attempt, timestamp } = event as WorkflowRunLiveEvent;
+  run.observations += 1;
+  const state = typeof type === "string" ? nodeStates[type] : undefined;
+  if (state && typeof nodeId === "string") {
+    run.nodes[nodeId] = {
+      state,
+      ...(typeof attempt === "number" ? { attempt } : {}),
+      ...(typeof timestamp === "string" ? { updatedAt: timestamp } : {}),
+    };
+  }
+  return true;
+}
+
 export class WorkflowLiveRuns {
   readonly #runs = new Map<string, WorkflowLiveRunStatus>();
   readonly #listeners = new Map<string, Set<WorkflowLiveRunListener>>();
 
-  begin(runId: string, workflowId: string, workflowVersion: number): void {
-    this.#runs.set(runId, {
+  /**
+   * Starts the live state of a dispatch. `earlierEvents` are the events the run already recorded:
+   * a run resumed after a wait begins with the node states it had reached before it.
+   */
+  begin(
+    runId: string,
+    workflowId: string,
+    workflowVersion: number,
+    earlierEvents: readonly unknown[] = [],
+  ): void {
+    const run: WorkflowLiveRunStatus = {
       runId,
       workflowId,
       workflowVersion,
       status: "running",
       nodes: {},
       observations: 0,
-    });
+    };
+    for (const event of earlierEvents) {
+      applyEvent(run, event);
+    }
+    this.#runs.set(runId, run);
     this.#notify(runId);
   }
 
   observe(runId: string, event: unknown): void {
     const run = this.#runs.get(runId);
-    if (!run || typeof event !== "object" || event === null) {
+    if (!run || !applyEvent(run, event)) {
       return;
-    }
-    const { type, nodeId, attempt, timestamp } = event as WorkflowRunLiveEvent;
-    run.observations += 1;
-    const state = typeof type === "string" ? nodeStates[type] : undefined;
-    if (state && typeof nodeId === "string") {
-      run.nodes[nodeId] = {
-        state,
-        ...(typeof attempt === "number" ? { attempt } : {}),
-        ...(typeof timestamp === "string" ? { updatedAt: timestamp } : {}),
-      };
     }
     this.#notify(runId);
   }
