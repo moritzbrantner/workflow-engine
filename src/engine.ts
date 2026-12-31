@@ -151,8 +151,11 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
     resume?: DispatchResume,
   ): Promise<DispatchAttempt> => {
     let run = claimed;
+    // Only a resumed run still has events here: the ones recorded before its wait. The dispatcher
+    // reports the events of this dispatch alone, so they are appended to those.
+    const earlierEvents = claimed.events;
     activeRunIds.add(run.id);
-    liveRuns.begin(run.id, run.workflowId, run.workflowVersion);
+    liveRuns.begin(run.id, run.workflowId, run.workflowVersion, earlierEvents);
 
     try {
       const runId = run.id;
@@ -184,13 +187,14 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
         // manual interruption below instead of being silently altered or replayed.
         assertOptionalJsonSafe(result.events, "events");
       }
+      const events = result.events ? [...(earlierEvents ?? []), ...result.events] : earlierEvents;
       if (result.status === "suspended") {
         assertOptionalJsonSafe(result.checkpoint, "checkpoint");
         run = {
           ...run,
           status: "waiting",
           waiting: waitFromCheckpoint(definition, result.checkpoint, finishedAt),
-          ...(result.events ? { events: clone(result.events) } : {}),
+          ...(events ? { events: clone(events) } : {}),
         };
       } else if (result.status === "succeeded") {
         // Binary outputs are retained host-side before the run is persisted; the record keeps
@@ -200,7 +204,7 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
           workflow: definition.workflow,
           run,
           output: result.output,
-          events: result.events,
+          events,
           simulated: run.simulated === true,
           finishedAt,
         });
@@ -218,7 +222,7 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
         run = {
           ...run,
           status: "cancelled",
-          ...(result.events ? { events: clone(result.events) } : {}),
+          ...(events ? { events: clone(events) } : {}),
           finishedAt,
         };
       } else {
@@ -226,7 +230,7 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
           ...run,
           status: "failed",
           error: clone(result.error),
-          ...(result.events ? { events: clone(result.events) } : {}),
+          ...(events ? { events: clone(events) } : {}),
           failureKind: "workflow",
           finishedAt,
         };
@@ -245,14 +249,14 @@ export function createWorkflowEngine(options: WorkflowEngineOptions): WorkflowEn
           finishedAt: now().toISOString(),
         };
       } else if (resume && retryable) {
-        // The response never reached the dispatcher. The claim dropped the checkpoint, so a retry
-        // from this record would start the whole run again; the task waits for an answer instead.
-        const { waiting, events } = resume.waitingRun;
+        // The response never reached the dispatcher. The claim kept the events but dropped the
+        // checkpoint, so a retry from this record would start the whole run again; the task waits
+        // for an answer instead.
+        const { waiting } = resume.waitingRun;
         run = {
           ...claimed,
           status: "waiting",
           ...(waiting ? { waiting } : {}),
-          ...(events ? { events } : {}),
           error: storedError(error),
           failureKind: "dispatch",
         };

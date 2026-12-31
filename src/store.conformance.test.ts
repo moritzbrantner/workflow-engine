@@ -164,6 +164,10 @@ function defineStoreConformance(name: string, factory: StoreFactory): void {
       fixture.store.saveRun(run);
       const running = fixture.store.claimRunForDispatch(run.id, "2026-10-18T10:00:01.000Z");
       assert.ok(running);
+      const eventsBeforeWait = [
+        { type: "node.succeeded", runId: run.id, nodeId: "expense", attempt: 1 },
+        { type: "run.suspended", runId: run.id },
+      ];
       fixture.store.saveRun({
         ...running,
         status: "waiting",
@@ -173,6 +177,7 @@ function defineStoreConformance(name: string, factory: StoreFactory): void {
           checkpoint: { waiting: { nodeId: "review", taskId: "review" } },
           since: "2026-10-18T10:00:02.000Z",
         },
+        events: eventsBeforeWait,
       });
 
       // Ordinary dispatch/recovery never claims a waiting run; a wrong task id cannot either.
@@ -195,6 +200,8 @@ function defineStoreConformance(name: string, factory: StoreFactory): void {
       assert.equal(resumed?.status, "running");
       assert.equal(resumed?.waiting, undefined);
       assert.equal(resumed?.dispatchAttempts, 2);
+      // A resumed run continues: the events from before its wait stay on the record.
+      assert.deepEqual(resumed?.events, eventsBeforeWait);
       assert.equal(
         reopened.claimRunForDispatch(run.id, "2026-10-18T10:00:05.000Z", {
           resumeTaskId: "review",

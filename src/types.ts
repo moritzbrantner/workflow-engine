@@ -94,6 +94,11 @@ export type WorkflowRunDispatchObserver = {
 
 /** Fields every dispatch result may carry. */
 export type WorkflowRunDispatchResultBase = {
+  /**
+   * The lifecycle events of this dispatch. A dispatch with `resume` reports only what happened
+   * since the resumption (Runner starts with `run.resumed`); the engine appends them to the events
+   * the run recorded before its wait.
+   */
   events?: readonly unknown[];
   /**
    * True when the dispatcher ran mocked operations (an isolated test run, Workflow Editor
@@ -231,6 +236,10 @@ export type WorkflowRunRecord = {
   context: Record<string, unknown>;
   output?: unknown;
   error?: unknown;
+  /**
+   * The lifecycle events the dispatcher reported, in order. A run that waited keeps the events
+   * from before each wait, followed by those of each continuation.
+   */
   events?: readonly unknown[];
   failureKind?: WorkflowRunFailureKind;
   recoveryDisposition?: WorkflowRunRecoveryDisposition;
@@ -294,7 +303,10 @@ export type WorkflowHumanTaskResponseValidator = (
 ) => readonly string[];
 
 export type WorkflowRunClaimOptions = {
-  /** Claim a `waiting` run whose pending task has this id, exactly once, to resume it. */
+  /**
+   * Claim a `waiting` run whose pending task has this id, exactly once, to resume it. The claimed
+   * record keeps its `events`; every other claim starts the run again and clears them.
+   */
   resumeTaskId?: string;
 };
 
