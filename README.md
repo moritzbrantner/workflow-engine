@@ -96,7 +96,25 @@ const store = createFileWorkflowEngineStore(".local/workflow-engine/state.json")
 const engine = createWorkflowEngine({ dispatcher, store });
 ```
 
-The file store atomically replaces a canonical JSON state file and serializes mutations through a lock file. Workflow-version reservation is conflict-aware, schedule claims survive restart, run identity is immutable, and terminal run states cannot regress. Lock ownership (the holder's pid, its Linux process start time, and a unique token) is published atomically. A lock whose holder process is gone, or whose pid now belongs to a different process incarnation, is reclaimed through an exclusive per-instance reclaim marker, so concurrent reclaimers can never remove a replacement lock.
+The file store keeps local JSON files beside the path it is given:
+
+| File                                                                                          | Contents                                                                             |
+| --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `state.json`                                                                                  | definitions and triggers                                                             |
+| `state.json.lock`                                                                             | present while one process changes the store                                          |
+| `state.json.records/runs/<sha256 of the run id>.json`                                         | one run                                                                              |
+| `state.json.records/run-keys/<sha256 of the idempotency key>.json`                            | the id of the run that holds the key                                                 |
+| `state.json.records/schedule-claims/<sha256 of the JSON array [triggerId, scheduledAt]>.json` | one claimed occurrence, with the id of its run when it was claimed together with one |
+
+- **Cost:** reading or saving one run, claiming an occurrence, and reading definitions or triggers touch a fixed number of files. They do not slow down as runs accumulate. `listRuns()`, and with it `recoverRuns()` and `listPendingTasks()`, reads every run file.
+- **Growth:** nothing removes finished runs. A scheduled run leaves three files: the run, its key and its claim.
+- **Interrupted writes:** every file is written to a temporary file and renamed into place. A change that needs several files writes the run file last, and a key or claim that names a run counts only when that run exists. A writer that dies halfway leaves nothing a reader takes for stored. Its `.tmp` files are ignored and stay until someone deletes them. The files are not flushed to disk with `fsync`, so this covers a killed process, not a power failure.
+- **Damaged files:** a run file that is not valid JSON fails every call that reads it, and the error names the file. Other runs stay readable through `getRun`.
+- **Older stores:** a `state.json` written before the run files existed holds everything in one file and is rejected as an unsupported schema. There is no migration: start with a new path.
+
+`bun run bench:file-store` times the store's calls against a history of finished runs.
+
+Mutations are serialized through the lock file. Workflow-version reservation is conflict-aware, schedule claims survive restart, run identity is immutable, and terminal run states cannot regress. Lock ownership (the holder's pid, its Linux process start time, and a unique token) is published atomically. A lock whose holder process is gone, or whose pid now belongs to a different process incarnation, is reclaimed through an exclusive per-instance reclaim marker, so concurrent reclaimers can never remove a replacement lock.
 
 Stored values must be JSON-safe so every store returns exactly what was saved: run input/context passed to `startRun` and dispatcher results may only contain plain objects, dense arrays, strings, booleans, `null`, and finite numbers. Non-JSON input is rejected with `WorkflowValueNotJsonSafeError`. Binary values in a succeeded output are the one exception: they are retained in the artifact store and recorded as references (see [Run results and artifacts](#run-results-and-artifacts)). Any other dispatcher result that is not JSON-safe is recorded as an `interrupted` run with `recoveryDisposition: "manual"` and a diagnostic instead of being altered or replayed.
 

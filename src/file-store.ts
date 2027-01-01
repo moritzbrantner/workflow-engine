@@ -2,16 +2,21 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   linkSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
-import { assertStorableRecord as assertStorable, withoutUndefinedFields } from "./json-value.js";
+import {
+  assertStorableRecord as assertStorable,
+  clone,
+  withoutUndefinedFields,
+} from "./json-value.js";
 import { assertWorkflowRunTransition, prepareWorkflowRunForDispatch } from "./run-state.js";
 import {
   WorkflowDefinitionVersionConflictError,
@@ -26,79 +31,120 @@ import type {
   WorkflowTrigger,
 } from "./types.js";
 
-const FILE_STORE_SCHEMA_VERSION = 1 as const;
+const FILE_STORE_SCHEMA_VERSION = 2 as const;
 const LOCK_RETRY_MILLISECONDS = 5;
 const LOCK_TIMEOUT_MILLISECONDS = 5_000;
 
+/** What the host registered. Its size follows the registrations, not the number of runs. */
 type PersistedWorkflowEngineState = {
   schemaVersion: typeof FILE_STORE_SCHEMA_VERSION;
   definitions: WorkflowDefinition[];
   triggers: WorkflowTrigger[];
-  scheduleClaims: WorkflowScheduleClaim[];
-  runs: WorkflowRunRecord[];
 };
 
-function emptyState(): PersistedWorkflowEngineState {
-  return {
-    schemaVersion: FILE_STORE_SCHEMA_VERSION,
-    definitions: [],
-    triggers: [],
-    scheduleClaims: [],
-    runs: [],
-  };
-}
+/** Names the run that holds an idempotency key. */
+type RunKeyPointer = { idempotencyKey: string; runId: string };
 
-function clone<T>(value: T): T {
-  return structuredClone(value);
+/** A claimed occurrence. `runId` names the queued run that `claimScheduleRun` stored with it. */
+type StoredScheduleClaim = { claim: WorkflowScheduleClaim; runId?: string };
+
+function emptyState(): PersistedWorkflowEngineState {
+  return { schemaVersion: FILE_STORE_SCHEMA_VERSION, definitions: [], triggers: [] };
 }
 
 function isErrno(error: unknown, code: string): error is NodeJS.ErrnoException {
   return error instanceof Error && "code" in error && error.code === code;
 }
 
-function parseState(value: unknown, filePath: string): PersistedWorkflowEngineState {
-  if (
-    typeof value !== "object" ||
-    value === null ||
-    Array.isArray(value) ||
-    !("schemaVersion" in value) ||
-    value.schemaVersion !== FILE_STORE_SCHEMA_VERSION ||
-    !("definitions" in value) ||
-    !Array.isArray(value.definitions) ||
-    !("triggers" in value) ||
-    !Array.isArray(value.triggers) ||
-    !("scheduleClaims" in value) ||
-    !Array.isArray(value.scheduleClaims) ||
-    !("runs" in value) ||
-    !Array.isArray(value.runs)
-  ) {
-    throw new Error(`Workflow engine state at ${filePath} has an unsupported or malformed schema.`);
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Parses one JSON file of the store; `undefined` when the file does not exist. */
+function readJsonFile(path: string, kind: string): unknown {
+  let contents: string;
+  try {
+    contents = readFileSync(path, "utf8");
+  } catch (error) {
+    if (isErrno(error, "ENOENT")) {
+      return undefined;
+    }
+    throw error;
   }
 
-  return clone(value as PersistedWorkflowEngineState);
+  try {
+    return JSON.parse(contents) as unknown;
+  } catch (error) {
+    throw new Error(
+      `Workflow engine ${kind} at ${path} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
+  }
+}
+
+function malformed(path: string, kind: string): Error {
+  return new Error(`Workflow engine ${kind} at ${path} is malformed.`);
 }
 
 function readState(filePath: string): PersistedWorkflowEngineState {
-  let contents: string;
-  try {
-    contents = readFileSync(filePath, "utf8");
-  } catch (error) {
-    if (isErrno(error, "ENOENT")) {
-      return emptyState();
-    }
-    throw error;
+  const value = readJsonFile(filePath, "state");
+  if (value === undefined) {
+    return emptyState();
   }
+  if (
+    !isRecord(value) ||
+    value.schemaVersion !== FILE_STORE_SCHEMA_VERSION ||
+    !Array.isArray(value.definitions) ||
+    !Array.isArray(value.triggers)
+  ) {
+    throw new Error(
+      `Workflow engine state at ${filePath} has an unsupported or malformed schema (expected schemaVersion ${FILE_STORE_SCHEMA_VERSION}).`,
+    );
+  }
+  return value as PersistedWorkflowEngineState;
+}
 
-  try {
-    return parseState(JSON.parse(contents) as unknown, filePath);
-  } catch (error) {
-    if (error instanceof SyntaxError) {
-      throw new Error(`Workflow engine state at ${filePath} is not valid JSON: ${error.message}`, {
-        cause: error,
-      });
-    }
-    throw error;
+function readRunFile(path: string): WorkflowRunRecord | undefined {
+  const value = readJsonFile(path, "run");
+  if (value === undefined) {
+    return undefined;
   }
+  if (
+    !isRecord(value) ||
+    typeof value.id !== "string" ||
+    typeof value.idempotencyKey !== "string" ||
+    typeof value.createdAt !== "string"
+  ) {
+    throw malformed(path, "run");
+  }
+  return value as WorkflowRunRecord;
+}
+
+function readRunKeyPointer(path: string): RunKeyPointer | undefined {
+  const value = readJsonFile(path, "run key");
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!isRecord(value) || typeof value.runId !== "string") {
+    throw malformed(path, "run key");
+  }
+  return value as RunKeyPointer;
+}
+
+function readStoredScheduleClaim(path: string): StoredScheduleClaim | undefined {
+  const value = readJsonFile(path, "schedule claim");
+  if (value === undefined) {
+    return undefined;
+  }
+  if (
+    !isRecord(value) ||
+    !isRecord(value.claim) ||
+    typeof value.claim.idempotencyKey !== "string" ||
+    (value.runId !== undefined && typeof value.runId !== "string")
+  ) {
+    throw malformed(path, "schedule claim");
+  }
+  return value as StoredScheduleClaim;
 }
 
 function compareStrings(left: string, right: string): number {
@@ -108,45 +154,48 @@ function compareStrings(left: string, right: string): number {
   return left > right ? 1 : 0;
 }
 
-function canonicalizeState(state: PersistedWorkflowEngineState): PersistedWorkflowEngineState {
+function compareRuns(left: WorkflowRunRecord, right: WorkflowRunRecord): number {
+  return compareStrings(left.createdAt, right.createdAt) || compareStrings(left.id, right.id);
+}
+
+/**
+ * The file of the record with this identity. Ids and keys are the host's strings, so the name is
+ * their digest: always a valid file name, whatever they contain and however long they are.
+ */
+function recordFileName(identity: string): string {
+  return `${createHash("sha256").update(identity).digest("hex")}.json`;
+}
+
+let temporaryFileSequence = 0;
+
+/**
+ * Replaces the file in one step: readers see the previous contents or the new ones, never a part.
+ * A writer that dies before the rename leaves a `.tmp` file behind, which nothing reads.
+ */
+function writeJsonFile(path: string, value: unknown): void {
+  mkdirSync(dirname(path), { recursive: true });
+  temporaryFileSequence += 1;
+  const temporaryPath = `${path}.${process.pid}.${temporaryFileSequence}.tmp`;
+
+  try {
+    writeFileSync(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    renameSync(temporaryPath, path);
+  } catch (error) {
+    unlinkIfPresent(temporaryPath);
+    throw error;
+  }
+}
+
+function writeState(filePath: string, state: PersistedWorkflowEngineState): void {
   state.definitions.sort(
     (left, right) =>
       compareStrings(left.workflowId, right.workflowId) || left.version - right.version,
   );
   state.triggers.sort((left, right) => compareStrings(left.id, right.id));
-  state.scheduleClaims.sort(
-    (left, right) =>
-      compareStrings(left.triggerId, right.triggerId) ||
-      compareStrings(left.scheduledAt, right.scheduledAt),
-  );
-  state.runs.sort(
-    (left, right) =>
-      compareStrings(left.createdAt, right.createdAt) || compareStrings(left.id, right.id),
-  );
-  return state;
-}
-
-let temporaryFileSequence = 0;
-
-function writeState(filePath: string, state: PersistedWorkflowEngineState): void {
-  mkdirSync(dirname(filePath), { recursive: true });
-  temporaryFileSequence += 1;
-  const temporaryPath = `${filePath}.${process.pid}.${temporaryFileSequence}.tmp`;
-  const serialized = `${JSON.stringify(canonicalizeState(clone(state)), null, 2)}\n`;
-
-  try {
-    writeFileSync(temporaryPath, serialized, { encoding: "utf8", mode: 0o600 });
-    renameSync(temporaryPath, filePath);
-  } catch (error) {
-    try {
-      unlinkSync(temporaryPath);
-    } catch (cleanupError) {
-      if (!isErrno(cleanupError, "ENOENT")) {
-        throw cleanupError;
-      }
-    }
-    throw error;
-  }
+  writeJsonFile(filePath, state);
 }
 
 function sleep(milliseconds: number): void {
@@ -380,12 +429,64 @@ function mutateState<T>(
   });
 }
 
-function sameScheduleClaim(left: WorkflowScheduleClaim, right: WorkflowScheduleClaim): boolean {
-  return left.triggerId === right.triggerId && left.scheduledAt === right.scheduledAt;
-}
-
+/**
+ * Single-host store in local JSON files. `path` names the state file; everything else lies
+ * beside it under the same name:
+ *
+ * - `<path>`: definitions and triggers.
+ * - `<path>.lock`: held by the one process that is changing the store.
+ * - `<path>.records/runs/<sha256 of the run id>.json`: one run.
+ * - `<path>.records/run-keys/<sha256 of the idempotency key>.json`: the id of the run with that key.
+ * - `<path>.records/schedule-claims/<sha256 of the JSON array [triggerId, scheduledAt]>.json`:
+ *   one claimed occurrence, with the id of its run when `claimScheduleRun` claimed it.
+ *
+ * Cost: reading or saving one run, claiming an occurrence and reading definitions or triggers
+ * touch a fixed number of files, so they do not slow down as runs accumulate. `listRuns` reads
+ * every run file. Nothing removes finished runs, their keys or claims.
+ *
+ * Every file is replaced atomically. A change that needs several files writes the run file last:
+ * a run key or a schedule claim that names a run counts only when that run exists and carries the
+ * same idempotency key. A writer that dies halfway therefore leaves nothing behind that a reader
+ * takes for stored, and the next writer overwrites what it left.
+ */
 export function createFileWorkflowEngineStore(path: string): WorkflowEngineStore {
   const filePath = resolve(path);
+  const runsPath = join(`${filePath}.records`, "runs");
+  const runPath = (runId: string) => join(runsPath, recordFileName(runId));
+  const runKeyPath = (idempotencyKey: string) =>
+    join(`${filePath}.records`, "run-keys", recordFileName(idempotencyKey));
+  const scheduleClaimPath = (claim: WorkflowScheduleClaim) =>
+    join(
+      `${filePath}.records`,
+      "schedule-claims",
+      recordFileName(JSON.stringify([claim.triggerId, claim.scheduledAt])),
+    );
+
+  const readRun = (runId: string) => readRunFile(runPath(runId));
+
+  const readRunByIdempotencyKey = (idempotencyKey: string): WorkflowRunRecord | undefined => {
+    const pointer = readRunKeyPointer(runKeyPath(idempotencyKey));
+    const run = pointer && readRun(pointer.runId);
+    return run?.idempotencyKey === idempotencyKey ? run : undefined;
+  };
+
+  const scheduleIsClaimed = (claim: WorkflowScheduleClaim): boolean => {
+    const stored = readStoredScheduleClaim(scheduleClaimPath(claim));
+    if (!stored) {
+      return false;
+    }
+    return (
+      stored.runId === undefined ||
+      readRun(stored.runId)?.idempotencyKey === stored.claim.idempotencyKey
+    );
+  };
+
+  /** Stores a run whose key file is missing. The run file comes last: it makes the key count. */
+  const writeRunWithKey = (run: WorkflowRunRecord): void => {
+    const pointer: RunKeyPointer = { idempotencyKey: run.idempotencyKey, runId: run.id };
+    writeJsonFile(runKeyPath(run.idempotencyKey), pointer);
+    writeJsonFile(runPath(run.id), run);
+  };
 
   return {
     saveDefinition(definition) {
@@ -401,7 +502,7 @@ export function createFileWorkflowEngineStore(path: string): WorkflowEngineStore
             existing.digest === definition.digest &&
             isDeepStrictEqual(existing.workflow, definition.workflow)
           ) {
-            return { value: clone(existing), changed: false };
+            return { value: existing, changed: false };
           }
           throw new WorkflowDefinitionVersionConflictError(
             definition.workflowId,
@@ -410,7 +511,8 @@ export function createFileWorkflowEngineStore(path: string): WorkflowEngineStore
         }
 
         const stored = withoutUndefinedFields(definition);
-        state.definitions.push(clone(stored));
+        state.definitions.push(stored);
+        // The result must not share objects with the caller's definition.
         return { value: clone(stored), changed: true };
       });
     },
@@ -418,8 +520,7 @@ export function createFileWorkflowEngineStore(path: string): WorkflowEngineStore
     listDefinitions(workflowId) {
       return readState(filePath)
         .definitions.filter((definition) => definition.workflowId === workflowId)
-        .sort((left, right) => left.version - right.version)
-        .map(clone);
+        .sort((left, right) => left.version - right.version);
     },
 
     saveTrigger(trigger) {
@@ -431,44 +532,42 @@ export function createFileWorkflowEngineStore(path: string): WorkflowEngineStore
           if (existing && isDeepStrictEqual(existing, trigger)) {
             return { value: undefined, changed: false };
           }
-          state.triggers[index] = clone(trigger);
+          state.triggers[index] = trigger;
         } else {
-          state.triggers.push(clone(trigger));
+          state.triggers.push(trigger);
         }
         return { value: undefined, changed: true };
       });
     },
 
     getTrigger(triggerId) {
-      const trigger = readState(filePath).triggers.find((candidate) => candidate.id === triggerId);
-      return trigger ? clone(trigger) : undefined;
+      return readState(filePath).triggers.find((candidate) => candidate.id === triggerId);
     },
 
     listTriggers() {
-      return readState(filePath)
-        .triggers.sort((left, right) => compareStrings(left.id, right.id))
-        .map(clone);
+      return readState(filePath).triggers.sort((left, right) => compareStrings(left.id, right.id));
     },
 
     claimSchedule(claim) {
       assertStorable(claim, "scheduleClaim");
-      return mutateState(filePath, (state) => {
-        if (state.scheduleClaims.some((candidate) => sameScheduleClaim(candidate, claim))) {
-          return { value: false, changed: false };
+      return withFileLock(filePath, () => {
+        if (scheduleIsClaimed(claim)) {
+          return false;
         }
-        state.scheduleClaims.push(clone(claim));
-        return { value: true, changed: true };
+        const stored: StoredScheduleClaim = { claim };
+        writeJsonFile(scheduleClaimPath(claim), stored);
+        return true;
       });
     },
 
     claimScheduleRun(claim, run) {
       assertStorable(claim, "scheduleClaim");
       assertStorable(run, "run");
-      return mutateState(filePath, (state) => {
-        if (state.scheduleClaims.some((candidate) => sameScheduleClaim(candidate, claim))) {
-          return { value: false, changed: false };
+      return withFileLock(filePath, () => {
+        if (scheduleIsClaimed(claim)) {
+          return false;
         }
-        if (state.runs.some((candidate) => candidate.id === run.id)) {
+        if (readRun(run.id)) {
           throw new WorkflowRunIdConflictError(run.id);
         }
         if (
@@ -481,87 +580,75 @@ export function createFileWorkflowEngineStore(path: string): WorkflowEngineStore
             "Scheduled workflow runs must start queued and match their schedule claim.",
           );
         }
-
-        const sameKey = state.runs.find(
-          (candidate) => candidate.idempotencyKey === run.idempotencyKey,
-        );
-        if (sameKey && sameKey.id !== run.id) {
+        if (readRunByIdempotencyKey(run.idempotencyKey)) {
           throw new WorkflowRunIdempotencyConflictError(run.idempotencyKey);
         }
         assertWorkflowRunTransition(undefined, run);
 
-        state.scheduleClaims.push(clone(claim));
-        state.runs.push(clone(run));
-        return { value: true, changed: true };
+        // Until the run file exists the claim does not count, so the two are stored as one.
+        const stored: StoredScheduleClaim = { claim, runId: run.id };
+        writeJsonFile(scheduleClaimPath(claim), stored);
+        writeRunWithKey(run);
+        return true;
       });
     },
 
     saveRun(run) {
       assertStorable(run, "run");
-      mutateState(filePath, (state) => {
-        const sameKey = state.runs.find(
-          (candidate) => candidate.idempotencyKey === run.idempotencyKey,
-        );
+      withFileLock(filePath, () => {
+        const sameKey = readRunByIdempotencyKey(run.idempotencyKey);
         if (sameKey && sameKey.id !== run.id) {
           throw new WorkflowRunIdempotencyConflictError(run.idempotencyKey);
         }
 
-        const index = state.runs.findIndex((candidate) => candidate.id === run.id);
-        const previous = index >= 0 ? state.runs[index] : undefined;
+        const previous = sameKey ?? readRun(run.id);
         assertWorkflowRunTransition(previous, run);
         if (previous && isDeepStrictEqual(previous, run)) {
-          return { value: undefined, changed: false };
+          return;
         }
-
-        if (index >= 0) {
-          state.runs[index] = clone(run);
+        if (sameKey) {
+          // The idempotency key of a stored run never changes, so its key file stays as it is.
+          writeJsonFile(runPath(run.id), run);
         } else {
-          state.runs.push(clone(run));
+          writeRunWithKey(run);
         }
-        return { value: undefined, changed: true };
       });
     },
 
     claimRunForDispatch(runId, startedAt, claimOptions) {
-      return mutateState(filePath, (state) => {
-        const index = state.runs.findIndex((candidate) => candidate.id === runId);
-        if (index < 0) {
-          return { value: undefined, changed: false };
-        }
-
-        const current = state.runs[index];
-        if (!current) {
-          return { value: undefined, changed: false };
-        }
-        const claimed = prepareWorkflowRunForDispatch(current, startedAt, claimOptions);
+      return withFileLock(filePath, () => {
+        const current = readRun(runId);
+        const claimed = current && prepareWorkflowRunForDispatch(current, startedAt, claimOptions);
         if (!claimed) {
-          return { value: undefined, changed: false };
+          return undefined;
         }
-
-        state.runs[index] = clone(claimed);
-        return { value: clone(claimed), changed: true };
+        writeJsonFile(runPath(runId), claimed);
+        return claimed;
       });
     },
 
     getRun(runId) {
-      const run = readState(filePath).runs.find((candidate) => candidate.id === runId);
-      return run ? clone(run) : undefined;
+      return readRun(runId);
     },
 
     getRunByIdempotencyKey(idempotencyKey) {
-      const run = readState(filePath).runs.find(
-        (candidate) => candidate.idempotencyKey === idempotencyKey,
-      );
-      return run ? clone(run) : undefined;
+      return readRunByIdempotencyKey(idempotencyKey);
     },
 
     listRuns() {
-      return readState(filePath)
-        .runs.sort(
-          (left, right) =>
-            compareStrings(left.createdAt, right.createdAt) || compareStrings(left.id, right.id),
-        )
-        .map(clone);
+      let fileNames: string[];
+      try {
+        fileNames = readdirSync(runsPath);
+      } catch (error) {
+        if (isErrno(error, "ENOENT")) {
+          return [];
+        }
+        throw error;
+      }
+      return fileNames
+        .filter((fileName) => fileName.endsWith(".json"))
+        .flatMap((fileName) => readRunFile(join(runsPath, fileName)) ?? [])
+        .sort(compareRuns);
     },
   };
 }

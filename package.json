@@ -16,6 +16,7 @@
     "format:check": "oxfmt --check",
     "lint": "oxlint --format=github",
     "host": "bun src/host-main.ts",
+    "bench:file-store": "bun benchmarks/file-store.ts",
     "test": "bun test",
     "verify": "bun run format:check && bun run lint && bun run check-types && bun test && bun run build"
   },
